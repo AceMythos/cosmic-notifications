@@ -7,7 +7,7 @@ use iced::widget::column;
 use iced::widget::slider;
 use std::rc::Rc;
 
-const IDLE: Duration = Duration::from_secs(4);
+const IDLE: Duration = Duration::from_secs(2);
 const OPEN: Duration = Duration::from_millis(320);
 const CLOSE: Duration = Duration::from_millis(280);
 
@@ -44,10 +44,13 @@ pub(super) enum Action {
     Send(String, String),
 }
 
-fn height(kind: LiveKind) -> u32 {
+fn height(kind: LiveKind, alerts: &LiveAlerts) -> u32 {
     match kind {
         LiveKind::Media => 182,
-        LiveKind::Message => 170,
+        LiveKind::Message => alerts.message.as_ref().map_or(0, |m| {
+            128 + 46 * u32::from(!m.reply_id.is_empty()) + 38 * m.actions.len().min(3) as u32
+        }),
+        LiveKind::Pairing => 138,
         LiveKind::Transfer => 112,
         _ => 102,
     }
@@ -88,7 +91,7 @@ mod tests {
     }
 
     #[test]
-    fn hover_holds_open_and_each_exit_gets_four_seconds() {
+    fn hover_holds_open_and_each_exit_gets_two_seconds() {
         let start = Instant::now();
         let mut state = State {
             expanded: true,
@@ -97,14 +100,14 @@ mod tests {
         state.tick(start + Duration::from_secs(10));
         assert!(state.closing.is_none());
         state.hover(false, start + Duration::from_secs(11));
-        state.hover(true, start + Duration::from_secs(14));
+        state.hover(true, start + Duration::from_secs(12));
         state.tick(start + Duration::from_secs(16));
         assert!(state.closing.is_none());
         let start = start + Duration::from_secs(17);
         state.hover(false, start);
-        state.tick(start + Duration::from_millis(3999));
+        state.tick(start + Duration::from_millis(1999));
         assert!(state.closing.is_none());
-        state.tick(start + Duration::from_secs(4));
+        state.tick(start + Duration::from_secs(2));
         assert!(state.closing.is_some());
         state.tick(start + IDLE + CLOSE);
         assert!(!state.expanded);
@@ -279,7 +282,7 @@ impl CosmicNotifications {
                     .alerts
                     .kinds()
                     .into_iter()
-                    .map(|k| height(k) + 10)
+                    .map(|k| height(k, &live.alerts) + 10)
                     .sum::<u32>())
                 .min(640),
             )
@@ -359,6 +362,7 @@ fn glyph(kind: LiveKind, size: u16) -> Element<'static, Message> {
     let tint = match kind {
         LiveKind::Timer | LiveKind::Transfer => Color::from_rgb8(105, 170, 255),
         LiveKind::Message => Color::from_rgb8(145, 229, 178),
+        LiveKind::Pairing => Color::from_rgb8(255, 194, 100),
         LiveKind::Media => Color::from_rgb8(239, 169, 214),
     };
     iced_container(icon::from_name(kind.icon()).size(size).symbolic(true))
@@ -583,7 +587,8 @@ impl State {
                     .as_ref()
                     .map(|m| if m.is_playing() { "Playing" } else { "Paused" }.into()),
                 LiveKind::Transfer => a.transfer.as_ref().map(|t| format!("{}%", t.percent)),
-                LiveKind::Message => a.message.as_ref().map(|m| short(&m.title, 11)),
+                LiveKind::Message => a.message.as_ref().map(|m| short(&m.app_name, 11)),
+                LiveKind::Pairing => Some("Pair device?".into()),
             }
             .unwrap_or_default();
             let mut content = if let Some(m) = &a.media
@@ -653,7 +658,7 @@ impl State {
                     iced_container(self.card(k))
                         .padding([16, 18])
                         .width(Length::Fill)
-                        .center_y(height(k) as f32)
+                        .center_y(height(k, a) as f32)
                         .class(glass(false)),
                 )
                 .on_press(Message::Live(Action::Select(k))),
@@ -824,39 +829,81 @@ impl State {
                 card.push(iced_container(buttons).center_x(Length::Fill))
                     .into()
             }
+            LiveKind::Pairing => {
+                let request = a.pairing.as_ref().unwrap();
+                let decide = |accept| {
+                    run(Command::Pair {
+                        request: request.clone(),
+                        accept,
+                    })
+                };
+                column![
+                    header.push(column![
+                        label("Pairing request", 13., gray),
+                        title(short(&request.name, 24)),
+                        label(short(&request.device_id, 36), 12., gray)
+                    ]),
+                    row![
+                        space::horizontal(),
+                        pill("Decline", false, decide(false)),
+                        pill("Accept", true, decide(true))
+                    ]
+                    .spacing(10)
+                ]
+                .spacing(12)
+                .into()
+            }
             LiveKind::Message => {
                 let m = a.message.as_ref().unwrap();
-                let send = Message::Live(Action::Send(m.device_id.clone(), m.notif_id.clone()));
-                let submit = send.clone();
-                header = header
-                    .push(
-                        column![
-                            label(short(&m.app_name, 23), 13., gray),
-                            title(short(&m.title, 20))
-                        ]
-                        .width(Length::Fill),
-                    )
-                    .push(pill(
+                let act = |action| {
+                    run(Command::PhoneAction {
+                        device_id: m.device_id.clone(),
+                        notif_id: m.notif_id.clone(),
+                        internal_id: m.internal_id.clone(),
+                        action,
+                    })
+                };
+                header = header.push(
+                    column![
+                        label(short(&m.device_name, 18), 13., gray),
+                        title(short(&m.app_name, 16))
+                    ]
+                    .width(Length::Fill),
+                );
+                if a.message_count > 1 && self.draft.is_empty() && !self.sending {
+                    header = header.push(pill("Next", false, run(Command::NextMessage)));
+                }
+                if m.dismissable {
+                    header = header.push(round(
+                        "window-close-symbolic",
                         "Dismiss",
+                        Some(act(None)),
                         false,
-                        run(Command::MessageDismiss {
-                            device_id: m.device_id.clone(),
-                            notif_id: m.notif_id.clone(),
-                        }),
                     ));
-                let input = text_input("Reply…", &self.draft)
-                    .on_input(|s| Message::Live(Action::Draft(s)))
-                    .on_submit(move |_| submit.clone())
-                    .width(Length::Fill);
-                column![
-                    header,
-                    label(short(&m.text, 70), 14., white),
-                    row![input, pill("Send", true, send)]
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                ]
-                .spacing(9)
-                .into()
+                }
+                let body = [m.title.as_str(), m.text.as_str()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(": ");
+                let mut card = column![header, label(short(&body, 70), 14., white)].spacing(9);
+                for action in m.actions.iter().take(3) {
+                    card = card.push(pill(short(action, 36), false, act(Some(action.clone()))));
+                }
+                if !m.reply_id.is_empty() {
+                    let send = Message::Live(Action::Send(m.device_id.clone(), m.notif_id.clone()));
+                    let submit = send.clone();
+                    let input = text_input("Reply…", &self.draft)
+                        .on_input(|s| Message::Live(Action::Draft(s)))
+                        .on_submit(move |_| submit.clone())
+                        .width(Length::Fill);
+                    card = card.push(
+                        row![input, pill("Send", true, send)]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                    );
+                }
+                card.into()
             }
         }
     }

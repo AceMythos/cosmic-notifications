@@ -4,7 +4,7 @@
 //! - OnePlus Clock on an authorized USB device and named systemd countdowns
 //! - MPRIS players (`org.mpris.MediaPlayer2.*`)
 //! - KDE Connect share transfer signals (`org.kde.kdeconnect.device.share`)
-//! - KDE Connect notifications with a reply ID
+//! - KDE Connect incoming pairing requests and actionable phone notifications
 
 use cosmic::iced::{
     Subscription,
@@ -33,14 +33,16 @@ pub enum LiveKind {
     Media,
     Transfer,
     Message,
+    Pairing,
 }
 
 impl LiveKind {
-    pub const ALL: [LiveKind; 4] = [
+    pub const ALL: [LiveKind; 5] = [
         LiveKind::Timer,
         LiveKind::Media,
         LiveKind::Transfer,
         LiveKind::Message,
+        LiveKind::Pairing,
     ];
 
     pub fn label(self) -> &'static str {
@@ -49,6 +51,7 @@ impl LiveKind {
             LiveKind::Media => "Music",
             LiveKind::Transfer => "Transfer",
             LiveKind::Message => "Message",
+            LiveKind::Pairing => "Pairing request",
         }
     }
 
@@ -58,6 +61,7 @@ impl LiveKind {
             LiveKind::Media => "audio-x-generic-symbolic",
             LiveKind::Transfer => "folder-download-symbolic",
             LiveKind::Message => "mail-unread-symbolic",
+            LiveKind::Pairing => "phone-symbolic",
         }
     }
 }
@@ -134,6 +138,15 @@ pub struct MessageAlert {
     pub title: String,
     pub text: String,
     pub reply_id: String,
+    pub internal_id: String,
+    pub actions: Vec<String>,
+    pub dismissable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pairing {
+    pub device_id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -142,6 +155,8 @@ pub struct LiveAlerts {
     pub media: Option<MediaAlert>,
     pub transfer: Option<TransferAlert>,
     pub message: Option<MessageAlert>,
+    pub message_count: usize,
+    pub pairing: Option<Pairing>,
 }
 
 impl LiveAlerts {
@@ -151,6 +166,7 @@ impl LiveAlerts {
             LiveKind::Media => self.media.is_some(),
             LiveKind::Transfer => self.transfer.is_some(),
             LiveKind::Message => self.message.is_some(),
+            LiveKind::Pairing => self.pairing.is_some(),
         }
     }
 
@@ -191,9 +207,16 @@ pub enum Command {
         reply_id: String,
         text: String,
     },
-    MessageDismiss {
+    Pair {
+        request: Pairing,
+        accept: bool,
+    },
+    NextMessage,
+    PhoneAction {
         device_id: String,
         notif_id: String,
+        internal_id: String,
+        action: Option<String>,
     },
 }
 
@@ -285,6 +308,8 @@ pub fn live_alerts() -> Subscription<Event> {
 }
 
 struct Watcher {
+    selected_message: Option<(String, String)>,
+    next_message: bool,
     paused: Option<(String, String, Instant)>,
     phone_timer: Option<TimerAlert>,
     next_phone_check: Instant,
@@ -296,6 +321,8 @@ struct Watcher {
 impl Watcher {
     fn new() -> Self {
         Self {
+            selected_message: None,
+            next_message: false,
             paused: None,
             phone_timer: None,
             next_phone_check: Instant::now(),
@@ -350,10 +377,23 @@ impl Watcher {
         } else {
             self.paused = None;
         }
-        let (message, names) = match self.session().await {
-            Some(conn) => poll_messages(conn, media.as_mut()).await,
-            None => (None, HashMap::new()),
+        let (pairing, (mut messages, names)) = match self.session().await {
+            Some(conn) => (
+                poll_pairing(conn).await,
+                poll_messages(conn, media.as_mut()).await,
+            ),
+            None => (None, (Vec::new(), HashMap::new())),
         };
+        let message_count = messages.len();
+        let message = select_message(
+            &mut messages,
+            self.selected_message.as_ref(),
+            self.next_message,
+        );
+        self.next_message = false;
+        self.selected_message = message
+            .as_ref()
+            .map(|m| (m.device_id.clone(), m.notif_id.clone()));
         if !names.is_empty() {
             self.device_names.extend(names);
         }
@@ -363,6 +403,8 @@ impl Watcher {
             media,
             transfer: self.transfer(),
             message,
+            message_count,
+            pairing,
         }
     }
 
@@ -645,21 +687,76 @@ impl Watcher {
                 }
                 None => return false,
             },
-            Command::MessageDismiss {
+            Command::NextMessage => {
+                self.next_message = true;
+                return true;
+            }
+            Command::Pair { request, accept } => {
+                let Some(conn) = self.session().await else {
+                    return false;
+                };
+                if poll_pairing(conn).await.as_ref() != Some(&request) {
+                    return false;
+                }
+                let path = format!("/modules/kdeconnect/devices/{}", request.device_id);
+                conn.call_method(
+                    Some(KDE_SERVICE),
+                    path.as_str(),
+                    Some("org.kde.kdeconnect.device"),
+                    if accept {
+                        "acceptPairing"
+                    } else {
+                        "cancelPairing"
+                    },
+                    &(),
+                )
+                .await
+                .map(|_| ())
+            }
+            Command::PhoneAction {
                 device_id,
                 notif_id,
+                internal_id,
+                action,
             } => match self.session().await {
                 Some(conn) => {
                     let path = kde_notification_path(&device_id, &notif_id);
-                    conn.call_method(
-                        Some(KDE_SERVICE),
-                        path.as_str(),
-                        Some("org.kde.kdeconnect.device.notifications.notification"),
-                        "dismiss",
-                        &(),
-                    )
-                    .await
-                    .map(|_| ())
+                    let Some(props) = notification_properties(conn, &path).await else {
+                        return false;
+                    };
+                    if internal_id.is_empty()
+                        || value_string(props.get("internalId")) != internal_id
+                    {
+                        return false;
+                    }
+                    if let Some(action) = action {
+                        if !value_strings(props.get("actions")).contains(&action) {
+                            return false;
+                        }
+                        let plugin =
+                            format!("/modules/kdeconnect/devices/{device_id}/notifications");
+                        conn.call_method(
+                            Some(KDE_SERVICE),
+                            plugin.as_str(),
+                            Some("org.kde.kdeconnect.device.notifications"),
+                            "sendAction",
+                            &(internal_id.as_str(), action.as_str()),
+                        )
+                        .await
+                        .map(|_| ())
+                    } else if value_bool(props.get("dismissable")) {
+                        conn.call_method(
+                            Some(KDE_SERVICE),
+                            path.as_str(),
+                            Some("org.kde.kdeconnect.device.notifications.notification"),
+                            "dismiss",
+                            &(),
+                        )
+                        .await
+                        .map(|_| ())
+                    } else {
+                        return false;
+                    }
                 }
                 None => return false,
             },
@@ -1160,10 +1257,81 @@ async fn poll_media(conn: &Connection) -> Option<MediaAlert> {
     fallback
 }
 
+async fn poll_pairing(conn: &Connection) -> Option<Pairing> {
+    let pending = conn
+        .call_method(
+            Some(KDE_SERVICE),
+            KDE_DAEMON_PATH,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.kde.kdeconnect.daemon", "pairingRequests"),
+        )
+        .await
+        .ok()?;
+    let ids = pending.body().deserialize::<OwnedValue>().ok()?;
+    let device_id = value_strings(Some(&ids)).into_iter().next()?;
+    let path = format!("/modules/kdeconnect/devices/{device_id}");
+    let reply = conn
+        .call_method(
+            Some(KDE_SERVICE),
+            path.as_str(),
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.kde.kdeconnect.device", "name"),
+        )
+        .await
+        .ok()?;
+    let name = String::try_from(reply.body().deserialize::<OwnedValue>().ok()?).ok()?;
+    Some(Pairing { device_id, name })
+}
+
+async fn notification_properties(
+    conn: &Connection,
+    path: &str,
+) -> Option<HashMap<String, OwnedValue>> {
+    conn.call_method(
+        Some(KDE_SERVICE),
+        path,
+        Some("org.freedesktop.DBus.Properties"),
+        "GetAll",
+        &("org.kde.kdeconnect.device.notifications.notification",),
+    )
+    .await
+    .ok()?
+    .body()
+    .deserialize()
+    .ok()
+}
+
+fn select_message(
+    messages: &mut [MessageAlert],
+    selected: Option<&(String, String)>,
+    advance: bool,
+) -> Option<MessageAlert> {
+    if messages.is_empty() {
+        return None;
+    }
+    messages.sort_by(|a, b| {
+        a.reply_id
+            .is_empty()
+            .cmp(&b.reply_id.is_empty())
+            .then(a.device_id.cmp(&b.device_id))
+            .then(a.notif_id.cmp(&b.notif_id))
+    });
+    let index = selected
+        .and_then(|(device, id)| {
+            messages
+                .iter()
+                .position(|m| &m.device_id == device && &m.notif_id == id)
+        })
+        .map_or(0, |i| (i + usize::from(advance)) % messages.len());
+    Some(messages[index].clone())
+}
+
 async fn poll_messages(
     conn: &Connection,
     mut media: Option<&mut MediaAlert>,
-) -> (Option<MessageAlert>, HashMap<String, String>) {
+) -> (Vec<MessageAlert>, HashMap<String, String>) {
     let mut device_names = HashMap::new();
     let Ok(reply) = conn
         .call_method(
@@ -1175,13 +1343,13 @@ async fn poll_messages(
         )
         .await
     else {
-        return (None, device_names);
+        return (Vec::new(), device_names);
     };
     let Ok(devices) = reply.body().deserialize::<Vec<String>>() else {
-        return (None, device_names);
+        return (Vec::new(), device_names);
     };
 
-    let mut message = None;
+    let mut messages = Vec::new();
     for device_id in devices {
         let device_name = match conn
             .call_method(
@@ -1221,19 +1389,7 @@ async fn poll_messages(
         };
         for notif_id in ids {
             let path = kde_notification_path(&device_id, &notif_id);
-            let Ok(reply) = conn
-                .call_method(
-                    Some(KDE_SERVICE),
-                    path.as_str(),
-                    Some("org.freedesktop.DBus.Properties"),
-                    "GetAll",
-                    &("org.kde.kdeconnect.device.notifications.notification",),
-                )
-                .await
-            else {
-                continue;
-            };
-            let Ok(props) = reply.body().deserialize::<HashMap<String, OwnedValue>>() else {
+            let Some(props) = notification_properties(conn, &path).await else {
                 continue;
             };
             let title = value_string(props.get("title"));
@@ -1262,14 +1418,27 @@ async fn poll_messages(
                 }
             }
             let reply_id = value_string(props.get("replyId"));
-            if message.is_some() || reply_id.trim().is_empty() {
+            let internal_id = value_string(props.get("internalId"));
+            let mut actions = value_strings(props.get("actions"));
+            actions.retain(|s| {
+                !internal_id.is_empty()
+                    && !s.trim().is_empty()
+                    && (reply_id.is_empty() || !s.eq_ignore_ascii_case("reply"))
+            });
+            if value_bool(props.get("silent"))
+                || (reply_id.trim().is_empty()
+                    && (actions.is_empty() || value_bool(props.get("ongoing"))))
+            {
                 continue;
             }
             let text = value_string(props.get("text"));
             if title.trim().is_empty() && text.trim().is_empty() {
                 continue;
             }
-            message = Some(MessageAlert {
+            messages.push(MessageAlert {
+                dismissable: !internal_id.is_empty() && value_bool(props.get("dismissable")),
+                internal_id,
+                actions,
                 device_id: device_id.clone(),
                 device_name: device_name.clone(),
                 notif_id: notif_id.clone(),
@@ -1280,7 +1449,7 @@ async fn poll_messages(
             });
         }
     }
-    (message, device_names)
+    (messages, device_names)
 }
 
 #[cfg(test)]

@@ -342,6 +342,7 @@ impl Notifications {
             "persistence",
             "actions",
             "inline-reply",
+            "x-cosmic-live-alerts",
             // TODO support these
             "action-icons",
             "body-markup",
