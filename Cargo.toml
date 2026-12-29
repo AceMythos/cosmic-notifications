@@ -21,7 +21,7 @@ color-backtrace = "0.7.2"
 cosmic-notifications-util = { path = "./cosmic-notifications-util" }
 cosmic-notifications-config = { path = "./cosmic-notifications-config" }
 cosmic-panel-config = { git = "https://github.com/pop-os/cosmic-panel" }
-rustix = "1.1.4"
+rustix = { version = "1.1.4", features = ["time"] }
 tokio = { version = "1.52.1", features = [
     "sync",
     "rt",

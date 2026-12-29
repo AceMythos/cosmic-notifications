@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod live_alerts;
 mod subscriptions;
 
 use config::APP_ID;

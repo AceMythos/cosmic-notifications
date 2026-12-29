@@ -1,4 +1,5 @@
 use crate::subscriptions::notifications;
+mod live;
 use cosmic::app::{Core, Settings};
 use cosmic::core::Auto;
 use cosmic::cosmic_config::{Config, ConfigGet, ConfigSet, CosmicConfigEntry};
@@ -180,6 +181,7 @@ struct PopupState {
 }
 
 struct CosmicNotifications {
+    live: live::State,
     core: Core,
     top: NotifSurface,
     overlay: NotifSurface,
@@ -202,6 +204,7 @@ struct CosmicNotifications {
 
 #[derive(Debug, Clone)]
 enum Message {
+    Live(live::Action),
     ActivateNotification(u32),
     ActionClicked(u32, ActionId),
     ActivationToken(Option<String>, u32, Option<ActionId>),
@@ -664,7 +667,7 @@ impl CosmicNotifications {
     /// Create/destroy the two layer surfaces and grow/shrink their popup
     /// chains so each layer shows exactly its popup notifications.
     fn sync_surfaces(&mut self) -> Task<Message> {
-        let mut tasks = Vec::new();
+        let mut tasks = vec![self.sync_live()];
         for layer in [Layer::Overlay, Layer::Top] {
             let desired = self.popups_on(layer);
             let current: Vec<u32> = self
@@ -1572,6 +1575,7 @@ impl cosmic::Application for CosmicNotifications {
                 popup_reply_open: None,
                 popup_reply_draft: String::new(),
                 center_open: false,
+                live: live::State::default(),
                 state_config,
             },
             Task::none(),
@@ -1593,6 +1597,7 @@ impl cosmic::Application for CosmicNotifications {
     #[allow(clippy::too_many_lines)]
     fn update(&mut self, message: Message) -> Task<Self::Message> {
         match message {
+            Message::Live(action) => return self.update_live(action),
             Message::ActivateNotification(id) => {
                 return self.activate_default(id);
             }
@@ -1631,6 +1636,7 @@ impl cosmic::Application for CosmicNotifications {
                 notifications::Event::AppletConnected => {
                     self.center_open = false;
                     self.broadcast();
+                    return self.sync_live();
                 }
             },
             Message::PopupDismiss(id) => {
@@ -1700,7 +1706,10 @@ impl cosmic::Application for CosmicNotifications {
         Task::none()
     }
 
-    fn view_window(&self, _: SurfaceId) -> Element<Message> {
+    fn view_window(&self, id: SurfaceId) -> Element<Message> {
+        if self.live.id == Some(id) {
+            return self.live.view();
+        }
         space::horizontal()
             .width(Length::Fill)
             .height(Length::Fixed(300.0))
@@ -1709,7 +1718,11 @@ impl cosmic::Application for CosmicNotifications {
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch(vec![
+            crate::live_alerts::live_alerts().map(|event| Message::Live(live::Action::Event(event))),
             listen_raw(|e, _, id| match e {
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), ..
+                }) => Some(Message::Live(live::Action::Collapse(id))),
                 cosmic::iced::Event::Window(iced::window::Event::Opened { position: _, size }) => {
                     Some(Message::PopupSize(id, size))
                 }
