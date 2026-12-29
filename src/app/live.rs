@@ -7,7 +7,7 @@ use iced::widget::column;
 use iced::widget::slider;
 use std::rc::Rc;
 
-const IDLE: Duration = Duration::from_secs(5);
+const IDLE: Duration = Duration::from_secs(4);
 const OPEN: Duration = Duration::from_millis(320);
 const CLOSE: Duration = Duration::from_millis(280);
 
@@ -88,16 +88,16 @@ mod tests {
     }
 
     #[test]
-    fn collapse_only_after_five_idle_seconds() {
+    fn collapse_only_after_four_idle_seconds() {
         let start = Instant::now();
         let mut state = State {
             expanded: true,
             last_input: Some(start),
             ..State::default()
         };
-        state.tick(start + IDLE - Duration::from_millis(1));
+        state.tick(start + Duration::from_millis(3999));
         assert!(state.closing.is_none());
-        state.tick(start + IDLE);
+        state.tick(start + Duration::from_secs(4));
         assert!(state.closing.is_some());
         state.tick(start + IDLE + CLOSE);
         assert!(!state.expanded);
