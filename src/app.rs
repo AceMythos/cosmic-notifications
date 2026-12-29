@@ -637,8 +637,17 @@ impl CosmicNotifications {
                 .iter()
                 .map(|slot| slot.notif_id)
                 .collect();
-            if current != desired {
-                while let Some(slot) = self.surface_mut(layer).popups.pop() {
+            // Keep the already-created prefix of the popup chain. A longer
+            // desired chain grows from the tail once the previous popup has
+            // reported its size, instead of being torn down and rebuilt on
+            // every size event.
+            let keep = current
+                .iter()
+                .zip(desired.iter())
+                .take_while(|(current_id, desired_id)| current_id == desired_id)
+                .count();
+            while self.surface(layer).popups.len() > keep {
+                if let Some(slot) = self.surface_mut(layer).popups.pop() {
                     tasks.push(destroy_popup::<Message>(slot.id).discard());
                 }
             }
