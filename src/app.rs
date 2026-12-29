@@ -184,6 +184,10 @@ struct CosmicNotifications {
     top: NotifSurface,
     overlay: NotifSurface,
     history: Vec<NotificationRecord>,
+    /// Transient notifications (for example clipboard feedback). They are
+    /// shown as popups but never enter Notification Center, the unread badge,
+    /// or persisted history.
+    transient: HashMap<u32, NotificationRecord>,
     known_apps: Vec<AppInfo>,
     popup_order: VecDeque<u32>,
     popup_states: HashMap<u32, PopupState>,
@@ -328,18 +332,29 @@ impl CosmicNotifications {
     }
 
     fn record(&self, id: u32) -> Option<&NotificationRecord> {
-        self.history.iter().find(|record| record.id() == id)
+        self.history
+            .iter()
+            .find(|record| record.id() == id)
+            .or_else(|| self.transient.get(&id))
     }
 
     fn record_mut(&mut self, id: u32) -> Option<&mut NotificationRecord> {
-        self.history.iter_mut().find(|record| record.id() == id)
+        if let Some(pos) = self.history.iter().position(|record| record.id() == id) {
+            return self.history.get_mut(pos);
+        }
+        self.transient.get_mut(&id)
     }
 
     fn trim_history(&mut self) {
         if self.history.len() > MAX_HISTORY {
             self.history.truncate(MAX_HISTORY);
         }
-        let existing: Vec<u32> = self.history.iter().map(NotificationRecord::id).collect();
+        let existing: Vec<u32> = self
+            .history
+            .iter()
+            .map(NotificationRecord::id)
+            .chain(self.transient.keys().copied())
+            .collect();
         self.popup_order.retain(|id| existing.contains(id));
         self.popup_states.retain(|id, _| existing.contains(id));
         if self
@@ -369,8 +384,23 @@ impl CosmicNotifications {
             self.popup_states.remove(&id);
         }
         self.popup_states.clear();
+        let transient: Vec<u32> = self.transient.drain().map(|(id, _)| id).collect();
+        for id in transient {
+            self.send_input(notifications::Input::Closed(
+                id,
+                CloseReason::Dismissed,
+            ));
+        }
         self.popup_reply_open = None;
         self.popup_reply_draft.clear();
+    }
+
+    /// Drop a transient notification without touching history or applet state.
+    fn drop_transient(&mut self, id: u32, reason: CloseReason) {
+        if self.transient.remove(&id).is_some() {
+            self.remove_popup(id);
+            self.send_input(notifications::Input::Closed(id, reason));
+        }
     }
 
     fn refresh_popup_timer(&mut self, id: u32) -> Task<Message> {
@@ -427,6 +457,12 @@ impl CosmicNotifications {
                         if self.popup_reply_open == Some(dead) {
                             self.popup_reply_open = None;
                             self.popup_reply_draft.clear();
+                        }
+                        if self.transient.remove(&dead).is_some() {
+                            self.send_input(notifications::Input::Closed(
+                                dead,
+                                CloseReason::Expired,
+                            ));
                         }
                     }
                 }
@@ -681,15 +717,35 @@ impl CosmicNotifications {
     }
 
     fn add_notification(&mut self, notification: Notification) -> Task<Message> {
-        let app_changed = self.note_app(&notification);
         if self.is_app_blocked(&notification) {
-            if app_changed {
-                self.broadcast();
-            }
             return Task::none();
         }
+        if notification.transient() {
+            let record = NotificationRecord::new(notification);
+            let id = record.id();
+            let had_history = self.history.iter().any(|existing| existing.id() == id);
+            self.history.retain(|existing| existing.id() != id);
+            self.transient.insert(id, record);
+            if !self.popup_allowed() {
+                self.drop_transient(id, CloseReason::Expired);
+                if had_history {
+                    self.broadcast();
+                    self.save_history();
+                    return self.sync_surfaces();
+                }
+                return Task::none();
+            }
+            let timer = self.show_popup(id, true);
+            if had_history {
+                self.broadcast();
+                self.save_history();
+            }
+            return Task::batch([timer, self.sync_surfaces()]);
+        }
+        self.note_app(&notification);
         let record = NotificationRecord::new(notification);
         let id = record.id();
+        self.transient.remove(&id);
         self.history.retain(|existing| existing.id() != id);
         self.history.insert(0, record);
         self.trim_history();
@@ -700,14 +756,33 @@ impl CosmicNotifications {
     }
 
     fn replace_notification(&mut self, notification: Notification) -> Task<Message> {
-        let app_changed = self.note_app(&notification);
         if self.is_app_blocked(&notification) {
-            if app_changed {
-                self.broadcast();
-            }
             return Task::none();
         }
         let id = notification.id;
+        if notification.transient() {
+            let had_history = self.history.iter().any(|record| record.id() == id);
+            self.history.retain(|record| record.id() != id);
+            let record = NotificationRecord::new(notification);
+            self.transient.insert(id, record);
+            if !self.popup_allowed() {
+                self.drop_transient(id, CloseReason::Expired);
+                if had_history {
+                    self.broadcast();
+                    self.save_history();
+                    return self.sync_surfaces();
+                }
+                return Task::none();
+            }
+            let timer = self.show_popup(id, true);
+            if had_history {
+                self.broadcast();
+                self.save_history();
+            }
+            return Task::batch([timer, self.sync_surfaces()]);
+        }
+        self.note_app(&notification);
+        self.transient.remove(&id);
         let Some(pos) = self.history.iter().position(|record| record.id() == id) else {
             tracing::debug!("Replacing unknown notification {id}; adding it instead");
             return self.add_notification(notification);
@@ -726,6 +801,10 @@ impl CosmicNotifications {
     }
 
     fn close_notification(&mut self, id: u32) -> Task<Message> {
+        if self.transient.contains_key(&id) {
+            self.drop_transient(id, CloseReason::CloseNotification);
+            return self.sync_surfaces();
+        }
         let existed = self.record(id).is_some();
         let archived = self.record(id).is_some_and(|record| record.reply_text.is_some());
         if archived {
@@ -750,7 +829,11 @@ impl CosmicNotifications {
     }
 
     fn dismiss_notification(&mut self, id: u32) -> Task<Message> {
-        let existed = self.record(id).is_some();
+        if self.transient.contains_key(&id) {
+            self.drop_transient(id, CloseReason::Dismissed);
+            return self.sync_surfaces();
+        }
+        let existed = self.history.iter().any(|record| record.id() == id);
         self.history.retain(|record| record.id() != id);
         self.remove_popup(id);
         self.send_input(notifications::Input::Closed(id, CloseReason::Dismissed));
@@ -761,7 +844,11 @@ impl CosmicNotifications {
         self.sync_surfaces()
     }
 
-    fn dismiss_popup(&mut self, id: u32) -> Task<Message> {
+    fn dismiss_popup(&mut self, id: u32, reason: CloseReason) -> Task<Message> {
+        if self.transient.contains_key(&id) {
+            self.drop_transient(id, reason);
+            return self.sync_surfaces();
+        }
         self.remove_popup(id);
         self.sync_surfaces()
     }
@@ -779,6 +866,7 @@ impl CosmicNotifications {
     }
 
     fn mark_read(&mut self, id: u32) -> Task<Message> {
+        let transient = self.transient.contains_key(&id);
         let Some(record) = self.record_mut(id) else {
             return Task::none();
         };
@@ -787,8 +875,10 @@ impl CosmicNotifications {
         }
         record.read = true;
         record.updated = false;
-        self.broadcast();
-        self.save_history();
+        if !transient {
+            self.broadcast();
+            self.save_history();
+        }
         self.sync_surfaces()
     }
 
@@ -808,6 +898,7 @@ impl CosmicNotifications {
         if clean.is_empty() {
             return Task::none();
         }
+        let transient = self.transient.contains_key(&id);
         let Some(record) = self.record_mut(id) else {
             return Task::none();
         };
@@ -815,12 +906,17 @@ impl CosmicNotifications {
         record.updated = false;
         record.reply_text = Some(clean.clone());
         self.remove_popup(id);
+        if transient {
+            self.transient.remove(&id);
+        }
         // Tell the client about the reply, then keep the card as archived
         // history. KNotifications follows up with CloseNotification, which we
         // still acknowledge while preserving this replied card.
         self.send_input(notifications::Input::Replied(id, clean));
-        self.broadcast();
-        self.save_history();
+        if !transient {
+            self.broadcast();
+            self.save_history();
+        }
         self.sync_surfaces()
     }
 
@@ -853,6 +949,7 @@ impl CosmicNotifications {
     }
 
     fn handle_action(&mut self, id: u32, action: ActionId, token: String) -> Task<Message> {
+        let transient = self.transient.contains_key(&id);
         let Some(record) = self.record(id) else {
             return Task::none();
         };
@@ -873,11 +970,14 @@ impl CosmicNotifications {
             self.remove_popup(id);
         } else {
             self.history.retain(|record| record.id() != id);
+            self.transient.remove(&id);
             self.remove_popup(id);
             self.send_input(notifications::Input::Closed(id, CloseReason::Dismissed));
         }
-        self.broadcast();
-        self.save_history();
+        if !transient {
+            self.broadcast();
+            self.save_history();
+        }
         self.sync_surfaces()
     }
 
@@ -907,24 +1007,34 @@ impl CosmicNotifications {
             self.save_known_apps();
         }
         if previous.blocked_apps != self.config.blocked_apps {
-            let blocked_ids: Vec<u32> = self
+            let blocked_apps = self.config.blocked_apps.clone();
+            let is_blocked_key = |record: &NotificationRecord| {
+                blocked_apps.contains(&record.notification.app_key())
+            };
+            let blocked_history: Vec<u32> = self
                 .history
                 .iter()
-                .filter(|record| self.is_app_blocked(&record.notification))
+                .filter(|record| is_blocked_key(record))
                 .map(NotificationRecord::id)
                 .collect();
-            if !blocked_ids.is_empty() {
-                let blocked_apps = self.config.blocked_apps.clone();
-                self.history.retain(|record| {
-                    !blocked_apps.contains(&record.notification.app_key())
-                });
-                for id in &blocked_ids {
+            let blocked_transient: Vec<u32> = self
+                .transient
+                .values()
+                .filter(|record| is_blocked_key(record))
+                .map(NotificationRecord::id)
+                .collect();
+            if !blocked_history.is_empty() || !blocked_transient.is_empty() {
+                self.history.retain(|record| !is_blocked_key(record));
+                self.transient.retain(|_, record| !is_blocked_key(record));
+                for id in blocked_history.iter().chain(blocked_transient.iter()) {
                     self.remove_popup(*id);
                 }
-                for id in &blocked_ids {
+                for id in blocked_history.iter().chain(blocked_transient.iter()) {
                     self.send_input(notifications::Input::Closed(*id, CloseReason::Dismissed));
                 }
-                self.save_history();
+                if !blocked_history.is_empty() {
+                    self.save_history();
+                }
             }
         }
         self.broadcast();
@@ -1455,6 +1565,7 @@ impl cosmic::Application for CosmicNotifications {
                 notifications_id: id::Id::new("Notifications"),
                 notifications_tx: None,
                 history,
+                transient: HashMap::new(),
                 known_apps,
                 popup_order: VecDeque::new(),
                 popup_states: HashMap::new(),
@@ -1523,14 +1634,14 @@ impl cosmic::Application for CosmicNotifications {
                 }
             },
             Message::PopupDismiss(id) => {
-                return self.dismiss_popup(id);
+                return self.dismiss_popup(id, CloseReason::Dismissed);
             }
             Message::PopupTimeout(id, generation) => {
                 let valid = self.popup_states.get(&id).is_some_and(|state| {
                     state.generation == generation && state.deadline.is_some()
                 });
                 if valid {
-                    return self.dismiss_popup(id);
+                    return self.dismiss_popup(id, CloseReason::Expired);
                 }
             }
             Message::PopupHover(id, inside) => {
