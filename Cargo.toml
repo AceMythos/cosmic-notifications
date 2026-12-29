@@ -28,6 +28,8 @@ tokio = { version = "1.52.1", features = [
     "tracing",
     "macros",
     "net",
+    "process",
+    "time",
     "io-util",
 ] }
 tracing = "0.1"

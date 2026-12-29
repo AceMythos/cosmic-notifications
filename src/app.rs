@@ -532,7 +532,7 @@ impl CosmicNotifications {
     /// the overlay popup stack so the two stacks don't overlap.
     fn margin_for(&self, layer: Layer) -> IcedMargin {
         let mut margin = IcedMargin {
-            top: 8,
+            top: 8 + self.live_offset(),
             right: 8,
             bottom: 8,
             left: 8,
@@ -570,14 +570,13 @@ impl CosmicNotifications {
         })
     }
 
-    /// Re-position the top surface below the overlay stack (no-op if the top
-    /// surface isn't currently shown).
-    fn sync_top_margin(&self) -> Task<Message> {
-        if !self.top.active {
-            return Task::none();
-        }
-        let m = self.margin_for(Layer::Top);
-        set_margin(self.top.id, m.top, m.right, m.bottom, m.left)
+    /// Keep both popup stacks below the live surface as its height changes.
+    fn sync_popup_margins(&self) -> Task<Message> {
+        Task::batch([Layer::Overlay, Layer::Top].into_iter().filter_map(|layer| {
+            let surface = self.surface(layer);
+            let m = self.margin_for(layer);
+            surface.active.then(|| set_margin(surface.id, m.top, m.right, m.bottom, m.left))
+        }))
     }
 
     /// Append one popup to the chain on `layer`, showing `notif_id`.
@@ -715,7 +714,7 @@ impl CosmicNotifications {
                 tasks.push(self.create_popup(layer, desired[popup_count]));
             }
         }
-        tasks.push(self.sync_top_margin());
+        tasks.push(self.sync_popup_margins());
         Task::batch(tasks)
     }
 
@@ -1679,6 +1678,12 @@ impl cosmic::Application for CosmicNotifications {
                 return cosmic::task::message(cosmic::Action::Surface(a));
             }
             Message::PopupSize(id, mut size) => {
+                if self.live.id == Some(id) {
+                    // The layer includes transparent space between cards and around Collapse.
+                    // Whole-window blur would expose the rectangular layer bounds.
+                    return iced::platform_specific::shell::wayland::commands::blur::blur(id, None)
+                        .discard();
+                }
                 let Some(slot) = self
                     .top
                     .popups

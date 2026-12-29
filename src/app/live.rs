@@ -73,7 +73,12 @@ mod tests {
 }
 
 impl CosmicNotifications {
+    pub(super) fn live_offset(&self) -> i32 {
+        self.live.id.map_or(0, |_| self.live.size.1 as i32 + 5)
+    }
+
     pub(super) fn update_live(&mut self, action: Action) -> Task<Message> {
+        let old_offset = self.live_offset();
         let live = &mut self.live;
         match action {
             Action::Event(Event::Ready(tx)) => live.sender = Some(tx),
@@ -148,11 +153,16 @@ impl CosmicNotifications {
                 live.run(cmd);
             }
         }
-        self.sync_live()
+        let surface = self.sync_live();
+        if old_offset != self.live_offset() {
+            Task::batch([surface, self.sync_popup_margins()])
+        } else {
+            surface
+        }
     }
 
     pub(super) fn sync_live(&mut self) -> Task<Message> {
-        let allowed = self.popup_allowed() && self.popup_order.is_empty();
+        let allowed = self.popup_allowed();
         let live = &mut self.live;
         if !allowed || live.alerts.is_empty() {
             live.expanded = false;
@@ -350,27 +360,28 @@ impl State {
         match kind {
             LiveKind::Timer => {
                 let t = a.timer.as_ref().unwrap();
-                header
-                    .push(
-                        column![
-                            label(short(&t.description, 23), 13., gray),
-                            label_font(
-                                stamp(t.remaining().as_secs_f64().ceil() as u64),
-                                31.,
-                                white,
-                                cosmic::font::semibold()
-                            )
-                        ]
-                        .width(Length::Fill),
-                    )
-                    .push(pill(
+                header = header.push(
+                    column![
+                        label(short(&t.description, 23), 13., gray),
+                        label_font(
+                            stamp(t.remaining().as_secs_f64().ceil() as u64),
+                            31.,
+                            white,
+                            cosmic::font::semibold()
+                        )
+                    ]
+                    .width(Length::Fill),
+                );
+                if let Some(unit_name) = &t.unit_name {
+                    header = header.push(pill(
                         "Stop",
                         false,
                         run(Command::StopTimer {
-                            unit_name: t.unit_name.clone(),
+                            unit_name: unit_name.clone(),
                         }),
-                    ))
-                    .into()
+                    ));
+                }
+                header.into()
             }
             LiveKind::Hotspot => {
                 let h = a.hotspot.as_ref().unwrap();

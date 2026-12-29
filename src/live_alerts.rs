@@ -1,7 +1,7 @@
-//! Live Alerts backed by real D-Bus sources.
+//! Live Alerts backed by D-Bus and read-only phone timer data.
 //!
 //! Sources:
-//! - systemd --user timers (`org.freedesktop.systemd1`)
+//! - OnePlus Clock on an authorized USB device and named systemd countdowns
 //! - MPRIS players (`org.mpris.MediaPlayer2.*`)
 //! - NetworkManager hotspot connections (`org.freedesktop.NetworkManager`)
 //! - KDE Connect share transfer signals (`org.kde.kdeconnect.device.share`)
@@ -71,7 +71,7 @@ impl LiveKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimerAlert {
-    pub unit_name: String,
+    pub unit_name: Option<String>,
     pub description: String,
     pub next_elapse_unix_us: u64,
 }
@@ -302,6 +302,8 @@ pub fn live_alerts() -> Subscription<Event> {
 }
 
 struct Watcher {
+    phone_timer: Option<TimerAlert>,
+    next_phone_check: Instant,
     session: Option<Connection>,
     system: Option<Connection>,
     transfers: HashMap<String, TransferAlert>,
@@ -311,6 +313,8 @@ struct Watcher {
 impl Watcher {
     fn new() -> Self {
         Self {
+            phone_timer: None,
+            next_phone_check: Instant::now(),
             session: None,
             system: None,
             transfers: HashMap::new(),
@@ -335,9 +339,20 @@ impl Watcher {
     async fn poll(&mut self) -> LiveAlerts {
         self.prune_transfers();
 
-        let timer = match self.session().await {
-            Some(conn) => poll_timer(conn).await,
-            None => None,
+        if Instant::now() >= self.next_phone_check {
+            self.phone_timer = poll_phone_timer().await;
+            self.next_phone_check = Instant::now() + Duration::from_secs(4);
+        }
+        let timer = match self
+            .phone_timer
+            .as_ref()
+            .filter(|t| !t.remaining().is_zero())
+        {
+            Some(timer) => Some(timer.clone()),
+            None => match self.session().await {
+                Some(conn) => poll_timer(conn).await,
+                None => None,
+            },
         };
         let media = match self.session().await {
             Some(conn) => poll_media(conn).await,
@@ -886,6 +901,68 @@ fn value_map(value: Option<&OwnedValue>) -> HashMap<String, OwnedValue> {
         .unwrap_or_default()
 }
 
+// OnePlus Clock schedules the countdown on Android's elapsed-realtime clock.
+// Compare timestamps from the same dump, independent of phone/desktop clock skew.
+fn phone_remaining(dump: &str) -> Option<Duration> {
+    let now: u64 = dump
+        .lines()
+        .find(|l| l.trim_start().starts_with("nowRTC="))?
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("nowELAPSED="))?
+        .parse()
+        .ok()?;
+    dump.lines()
+        .map(str::trim_start)
+        .filter(|l| {
+            l.starts_with("ELAPSED_WAKEUP #")
+                && l.contains(" com.oneplus.deskclock}")
+                && l.contains(" action oplus.intent.action.TIMER.ALERT ")
+        })
+        .filter_map(|l| {
+            let end: u64 = l
+                .split_once(" whenElapsed ")?
+                .1
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()?;
+            end.checked_sub(now).filter(|ms| *ms > 0)
+        })
+        .min()
+        .map(Duration::from_millis)
+}
+
+async fn poll_phone_timer() -> Option<TimerAlert> {
+    // Never start the ADB server on a desktop that isn't already using it.
+    tokio::net::TcpStream::connect("127.0.0.1:5037")
+        .await
+        .ok()?;
+    let mut cmd = tokio::process::Command::new("/usr/bin/adb");
+    cmd.kill_on_drop(true).args([
+        "-d",
+        "shell",
+        "dumpsys alarm | grep -F -e 'nowELAPSED=' -e 'action oplus.intent.action.TIMER.ALERT '",
+    ]);
+    let started = Instant::now();
+    let out = tokio::time::timeout(Duration::from_millis(900), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let remaining = phone_remaining(std::str::from_utf8(&out.stdout).ok()?)?;
+    let deadline = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .checked_add(remaining.saturating_sub(started.elapsed() / 2))?;
+    Some(TimerAlert {
+        unit_name: None,
+        description: "OnePlus Clock".into(),
+        next_elapse_unix_us: deadline.as_micros().try_into().ok()?,
+    })
+}
+
 async fn poll_timer(conn: &Connection) -> Option<TimerAlert> {
     let reply = conn
         .call_method(
@@ -893,7 +970,7 @@ async fn poll_timer(conn: &Connection) -> Option<TimerAlert> {
             SYSTEMD_PATH,
             Some("org.freedesktop.systemd1.Manager"),
             "ListUnitsByPatterns",
-            &(vec!["active"], vec!["*.timer"]),
+            &(vec!["active"], vec!["countdown-*.timer", "timer-*.timer"]),
         )
         .await
         .ok()?;
@@ -999,7 +1076,7 @@ async fn poll_timer(conn: &Connection) -> Option<TimerAlert> {
             .is_none_or(|current| next_us < current.next_elapse_unix_us);
         if replace {
             best = Some(TimerAlert {
-                unit_name: name.clone(),
+                unit_name: Some(name.clone()),
                 description: if description.trim().is_empty() {
                     name
                 } else {
@@ -1288,6 +1365,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phone_countdown_uses_elapsed_time_and_ignores_other_alarms() {
+        let dump = "nowRTC=123 nowELAPSED=100000
+            ELAPSED_WAKEUP #1: Alarm{type 2 whenElapsed 132000 com.oneplus.deskclock} action change_state component null
+            ELAPSED_WAKEUP #2: Alarm{type 2 origWhen 940000 whenElapsed 940000 com.oneplus.deskclock} uid 10000 whenElapsed 940000 windowLength 0 action oplus.intent.action.TIMER.ALERT component null";
+        assert_eq!(phone_remaining(dump), Some(Duration::from_secs(840)));
+        assert_eq!(phone_remaining(&dump.replace("940000", "99000")), None);
+        assert_eq!(
+            phone_remaining(&dump.replace("com.oneplus.deskclock", "other")),
+            None
+        );
+    }
+
+    #[test]
     fn share_paths_require_a_device_and_plugin() {
         assert_eq!(
             parse_device_signal_path("/modules/kdeconnect/devices/abc/share"),
@@ -1350,7 +1440,14 @@ mod tests {
             watcher.device_names.len()
         );
         if let Some(timer) = alerts.timer {
-            assert!(timer.unit_name.ends_with(".timer"));
+            println!(
+                "{}: {} ms remaining",
+                timer.description,
+                timer.remaining().as_millis()
+            );
+            if let Some(unit) = &timer.unit_name {
+                assert!(unit.ends_with(".timer"));
+            }
             assert!(!timer.remaining().is_zero());
         }
     }
