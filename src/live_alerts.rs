@@ -3,7 +3,6 @@
 //! Sources:
 //! - OnePlus Clock on an authorized USB device and named systemd countdowns
 //! - MPRIS players (`org.mpris.MediaPlayer2.*`)
-//! - NetworkManager hotspot connections (`org.freedesktop.NetworkManager`)
 //! - KDE Connect share transfer signals (`org.kde.kdeconnect.device.share`)
 //! - KDE Connect notifications with a reply ID
 
@@ -21,8 +20,6 @@ use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant as OwnedValue};
 
 const KDE_SERVICE: &str = "org.kde.kdeconnect";
 const KDE_DAEMON_PATH: &str = "/modules/kdeconnect";
-const NM_SERVICE: &str = "org.freedesktop.NetworkManager";
-const NM_PATH: &str = "/org/freedesktop/NetworkManager";
 const SYSTEMD_SERVICE: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -34,16 +31,14 @@ const TRANSFER_FAIL_HOLD: Duration = Duration::from_secs(6);
 pub enum LiveKind {
     Timer,
     Media,
-    Hotspot,
     Transfer,
     Message,
 }
 
 impl LiveKind {
-    pub const ALL: [LiveKind; 5] = [
+    pub const ALL: [LiveKind; 4] = [
         LiveKind::Timer,
         LiveKind::Media,
-        LiveKind::Hotspot,
         LiveKind::Transfer,
         LiveKind::Message,
     ];
@@ -52,7 +47,6 @@ impl LiveKind {
         match self {
             LiveKind::Timer => "Timer",
             LiveKind::Media => "Music",
-            LiveKind::Hotspot => "Hotspot",
             LiveKind::Transfer => "Transfer",
             LiveKind::Message => "Message",
         }
@@ -62,7 +56,6 @@ impl LiveKind {
         match self {
             LiveKind::Timer => "alarm-symbolic",
             LiveKind::Media => "audio-x-generic-symbolic",
-            LiveKind::Hotspot => "network-wireless-hotspot-symbolic",
             LiveKind::Transfer => "folder-download-symbolic",
             LiveKind::Message => "mail-unread-symbolic",
         }
@@ -89,6 +82,8 @@ impl TimerAlert {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaAlert {
     pub player: String,
+    pub identity: String,
+    pub artwork: Option<std::path::PathBuf>,
     pub title: String,
     pub artist: String,
     pub playback_status: String,
@@ -105,13 +100,6 @@ impl MediaAlert {
     pub fn is_playing(&self) -> bool {
         self.playback_status.eq_ignore_ascii_case("Playing")
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct HotspotAlert {
-    pub connection_path: String,
-    pub id: String,
-    pub ssid: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +140,6 @@ pub struct MessageAlert {
 pub struct LiveAlerts {
     pub timer: Option<TimerAlert>,
     pub media: Option<MediaAlert>,
-    pub hotspot: Option<HotspotAlert>,
     pub transfer: Option<TransferAlert>,
     pub message: Option<MessageAlert>,
 }
@@ -162,7 +149,6 @@ impl LiveAlerts {
         match kind {
             LiveKind::Timer => self.timer.is_some(),
             LiveKind::Media => self.media.is_some(),
-            LiveKind::Hotspot => self.hotspot.is_some(),
             LiveKind::Transfer => self.transfer.is_some(),
             LiveKind::Message => self.message.is_some(),
         }
@@ -198,9 +184,6 @@ pub enum Command {
         player: String,
         track_id: String,
         position_us: i64,
-    },
-    HotspotDeactivate {
-        connection_path: String,
     },
     MessageReply {
         device_id: String,
@@ -302,10 +285,10 @@ pub fn live_alerts() -> Subscription<Event> {
 }
 
 struct Watcher {
+    paused: Option<(String, String, Instant)>,
     phone_timer: Option<TimerAlert>,
     next_phone_check: Instant,
     session: Option<Connection>,
-    system: Option<Connection>,
     transfers: HashMap<String, TransferAlert>,
     device_names: HashMap<String, String>,
 }
@@ -313,10 +296,10 @@ struct Watcher {
 impl Watcher {
     fn new() -> Self {
         Self {
+            paused: None,
             phone_timer: None,
             next_phone_check: Instant::now(),
             session: None,
-            system: None,
             transfers: HashMap::new(),
             device_names: HashMap::new(),
         }
@@ -327,13 +310,6 @@ impl Watcher {
             self.session = connect_session().await;
         }
         self.session.as_ref()
-    }
-
-    async fn system(&mut self) -> Option<&Connection> {
-        if self.system.is_none() {
-            self.system = connect_system().await;
-        }
-        self.system.as_ref()
     }
 
     async fn poll(&mut self) -> LiveAlerts {
@@ -354,16 +330,28 @@ impl Watcher {
                 None => None,
             },
         };
-        let media = match self.session().await {
+        let mut media = match self.session().await {
             Some(conn) => poll_media(conn).await,
             None => None,
         };
-        let hotspot = match self.system().await {
-            Some(conn) => poll_hotspot(conn).await,
-            None => None,
-        };
+        if let Some(m) = &media
+            && !m.is_playing()
+        {
+            if let Some((player, title, since)) = &self.paused
+                && *player == m.player
+                && *title == m.title
+            {
+                if since.elapsed() >= Duration::from_secs(30) {
+                    media = None;
+                }
+            } else {
+                self.paused = Some((m.player.clone(), m.title.clone(), Instant::now()));
+            }
+        } else {
+            self.paused = None;
+        }
         let (message, names) = match self.session().await {
-            Some(conn) => poll_messages(conn).await,
+            Some(conn) => poll_messages(conn, media.as_mut()).await,
             None => (None, HashMap::new()),
         };
         if !names.is_empty() {
@@ -373,7 +361,6 @@ impl Watcher {
         LiveAlerts {
             timer,
             media,
-            hotspot,
             transfer: self.transfer(),
             message,
         }
@@ -605,24 +592,6 @@ impl Watcher {
                 },
                 None => return false,
             },
-            Command::HotspotDeactivate { connection_path } => match self.system().await {
-                Some(conn) => match OwnedObjectPath::try_from(connection_path.as_str()) {
-                    Ok(path) => conn
-                        .call_method(
-                            Some(NM_SERVICE),
-                            NM_PATH,
-                            Some("org.freedesktop.NetworkManager"),
-                            "DeactivateConnection",
-                            &(path,),
-                        )
-                        .await
-                        .map(|_| ()),
-                    Err(err) => Err(zbus::Error::Failure(format!(
-                        "invalid NetworkManager connection path: {err}"
-                    ))),
-                },
-                None => return false,
-            },
             Command::MessageReply {
                 device_id,
                 notif_id,
@@ -725,20 +694,6 @@ async fn connect_session() -> Option<Connection> {
         Ok(conn) => Some(conn),
         Err(err) => {
             debug!("Live alerts session D-Bus unavailable: {err}");
-            None
-        }
-    }
-}
-
-async fn connect_system() -> Option<Connection> {
-    match zbus::connection::Builder::system()
-        .method_timeout(CONNECT_TIMEOUT)
-        .build()
-        .await
-    {
-        Ok(conn) => Some(conn),
-        Err(err) => {
-            debug!("Live alerts system D-Bus unavailable: {err}");
             None
         }
     }
@@ -863,12 +818,6 @@ fn value_bool(value: Option<&OwnedValue>) -> bool {
         .and_then(|value| value.try_clone().ok())
         .and_then(|value| bool::try_from(value).ok())
         .unwrap_or(false)
-}
-
-fn value_u32(value: Option<&OwnedValue>) -> Option<u32> {
-    value
-        .and_then(|value| value.try_clone().ok())
-        .and_then(|value| u32::try_from(value).ok())
 }
 
 fn value_i64(value: Option<&OwnedValue>) -> Option<i64> {
@@ -1100,7 +1049,9 @@ async fn poll_media(conn: &Connection) -> Option<MediaAlert> {
         )
         .await
         .ok()?;
-    let names: Vec<String> = names.body().deserialize().ok()?;
+    let mut names: Vec<String> = names.body().deserialize().ok()?;
+    // A proxy can retain a stale track while the phone switches players.
+    names.sort_by_key(|name| name == "org.mpris.MediaPlayer2.playerctld");
     let mut fallback: Option<MediaAlert> = None;
 
     for name in names {
@@ -1152,7 +1103,37 @@ async fn poll_media(conn: &Connection) -> Option<MediaAlert> {
         let track_id = value_owned_object_path(metadata.get("mpris:trackid"))
             .map(|path| path.to_string())
             .unwrap_or_default();
+        let identity = conn
+            .call_method(
+                Some(name.as_str()),
+                "/org/mpris/MediaPlayer2",
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.mpris.MediaPlayer2", "Identity"),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.body().deserialize::<OwnedValue>().ok())
+            .and_then(|v| String::try_from(v).ok())
+            .unwrap_or_else(|| {
+                name.trim_start_matches("org.mpris.MediaPlayer2.")
+                    .to_owned()
+            });
+        let artwork = value_string(metadata.get("mpris:artUrl"))
+            .strip_prefix("file:///")
+            .map(|p| std::path::Path::new("/").join(p))
+            .filter(|p| {
+                p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| matches!(ext, "jpg" | "jpeg" | "png" | "webp"))
+            })
+            .filter(|p| {
+                p.metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() < 12_000_000)
+            });
         let alert = MediaAlert {
+            identity,
+            artwork,
             can_toggle: value_bool(props.get(if playback_status == "Playing" {
                 "CanPause"
             } else {
@@ -1179,88 +1160,10 @@ async fn poll_media(conn: &Connection) -> Option<MediaAlert> {
     fallback
 }
 
-async fn poll_hotspot(conn: &Connection) -> Option<HotspotAlert> {
-    let reply = conn
-        .call_method(
-            Some(NM_SERVICE),
-            NM_PATH,
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &("org.freedesktop.NetworkManager", "ActiveConnections"),
-        )
-        .await
-        .ok()?;
-    let value = reply.body().deserialize::<OwnedValue>().ok()?;
-    let active_paths = Vec::<OwnedObjectPath>::try_from(value).ok()?;
-
-    for path in active_paths {
-        let Ok(reply) = conn
-            .call_method(
-                Some(NM_SERVICE),
-                path.as_str(),
-                Some("org.freedesktop.DBus.Properties"),
-                "GetAll",
-                &("org.freedesktop.NetworkManager.Connection.Active",),
-            )
-            .await
-        else {
-            continue;
-        };
-        let Ok(props) = reply.body().deserialize::<HashMap<String, OwnedValue>>() else {
-            continue;
-        };
-        let connection_type = value_string(props.get("Type"));
-        let state = value_u32(props.get("State")).unwrap_or(0);
-        if connection_type != "802-11-wireless" || state != 2 {
-            continue;
-        }
-        let Some(settings_path) = value_owned_object_path(props.get("Connection")) else {
-            continue;
-        };
-        let Ok(reply) = conn
-            .call_method(
-                Some(NM_SERVICE),
-                settings_path.as_str(),
-                Some("org.freedesktop.NetworkManager.Settings.Connection"),
-                "GetSettings",
-                &(),
-            )
-            .await
-        else {
-            continue;
-        };
-        let Ok(settings) = reply
-            .body()
-            .deserialize::<HashMap<String, HashMap<String, OwnedValue>>>()
-        else {
-            continue;
-        };
-        let mode = value_string(
-            settings
-                .get("802-11-wireless")
-                .and_then(|wireless| wireless.get("mode")),
-        );
-        if !mode.eq_ignore_ascii_case("ap") {
-            continue;
-        }
-        let id = value_string(props.get("Id"));
-        let ssid = settings
-            .get("802-11-wireless")
-            .and_then(|wireless| wireless.get("ssid"))
-            .and_then(|value| value.try_clone().ok())
-            .and_then(|value| Vec::<u8>::try_from(value).ok())
-            .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
-            .unwrap_or_default();
-        return Some(HotspotAlert {
-            connection_path: path.to_string(),
-            id: id.clone(),
-            ssid: if ssid.is_empty() { id } else { ssid },
-        });
-    }
-    None
-}
-
-async fn poll_messages(conn: &Connection) -> (Option<MessageAlert>, HashMap<String, String>) {
+async fn poll_messages(
+    conn: &Connection,
+    mut media: Option<&mut MediaAlert>,
+) -> (Option<MessageAlert>, HashMap<String, String>) {
     let mut device_names = HashMap::new();
     let Ok(reply) = conn
         .call_method(
@@ -1333,11 +1236,35 @@ async fn poll_messages(conn: &Connection) -> (Option<MessageAlert>, HashMap<Stri
             let Ok(props) = reply.body().deserialize::<HashMap<String, OwnedValue>>() else {
                 continue;
             };
+            let title = value_string(props.get("title"));
+            let app_name = value_string(props.get("appName"));
+            if let Some(m) = media.as_deref_mut()
+                && m.player.starts_with("org.mpris.MediaPlayer2.kdeconnect.")
+                && m.artwork.is_none()
+                && !title.is_empty()
+                && title == m.title
+                && m.identity == format!("{app_name} - {device_name}")
+            {
+                // KDE Connect keeps artwork in its local icon cache even when hasIcon is false.
+                let path = std::path::PathBuf::from(value_string(props.get("iconPath")));
+                if let Some(user) = std::env::var_os("USER")
+                    && path.parent()
+                        == Some(
+                            std::env::temp_dir()
+                                .join(format!("kdeconnect_{}", user.to_string_lossy()))
+                                .as_path(),
+                        )
+                    && path
+                        .symlink_metadata()
+                        .is_ok_and(|s| s.is_file() && s.len() < 4_000_000)
+                {
+                    m.artwork = Some(path);
+                }
+            }
             let reply_id = value_string(props.get("replyId"));
-            if reply_id.trim().is_empty() {
+            if message.is_some() || reply_id.trim().is_empty() {
                 continue;
             }
-            let title = value_string(props.get("title"));
             let text = value_string(props.get("text"));
             if title.trim().is_empty() && text.trim().is_empty() {
                 continue;
@@ -1346,15 +1273,11 @@ async fn poll_messages(conn: &Connection) -> (Option<MessageAlert>, HashMap<Stri
                 device_id: device_id.clone(),
                 device_name: device_name.clone(),
                 notif_id: notif_id.clone(),
-                app_name: value_string(props.get("appName")),
+                app_name,
                 title,
                 text,
                 reply_id,
             });
-            break;
-        }
-        if message.is_some() {
-            break;
         }
     }
     (message, device_names)
@@ -1428,11 +1351,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a running desktop with user and system D-Bus"]
+    #[ignore = "requires a running desktop with user D-Bus"]
     async fn desktop_sources() {
         let mut watcher = Watcher::new();
         assert!(watcher.session().await.is_some());
-        assert!(watcher.system().await.is_some());
         let alerts = watcher.poll().await;
         println!(
             "Live sources: {:?}, reachable devices: {}",

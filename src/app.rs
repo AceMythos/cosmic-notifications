@@ -1723,6 +1723,7 @@ impl cosmic::Application for CosmicNotifications {
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch(vec![
+            self.live.frames(),
             crate::live_alerts::live_alerts().map(|event| Message::Live(live::Action::Event(event))),
             listen_raw(|e, _, id| match e {
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
