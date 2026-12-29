@@ -1726,6 +1726,12 @@ impl cosmic::Application for CosmicNotifications {
             self.live.frames(),
             crate::live_alerts::live_alerts().map(|event| Message::Live(live::Action::Event(event))),
             listen_raw(|e, _, id| match e {
+                iced::Event::Mouse(iced::mouse::Event::CursorEntered) => {
+                    Some(Message::Live(live::Action::Hover(id, true)))
+                }
+                iced::Event::Mouse(iced::mouse::Event::CursorLeft) => {
+                    Some(Message::Live(live::Action::Hover(id, false)))
+                }
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape), ..
                 }) => Some(Message::Live(live::Action::Collapse(id))),

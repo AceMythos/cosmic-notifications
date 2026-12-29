@@ -16,7 +16,7 @@ pub(super) struct State {
     pub(super) id: Option<SurfaceId>,
     size: (u32, u32),
     expanded: bool,
-    last_input: Option<Instant>,
+    left_at: Option<Instant>,
     opening: Option<Instant>,
     closing: Option<Instant>,
     seek: Option<f32>,
@@ -33,7 +33,7 @@ pub(super) enum Action {
     Event(Event),
     Expand,
     Frame,
-    Activity,
+    Hover(SurfaceId, bool),
     Select(LiveKind),
     Seek(f32),
     SeekEnd,
@@ -88,13 +88,20 @@ mod tests {
     }
 
     #[test]
-    fn collapse_only_after_four_idle_seconds() {
+    fn hover_holds_open_and_each_exit_gets_four_seconds() {
         let start = Instant::now();
         let mut state = State {
             expanded: true,
-            last_input: Some(start),
             ..State::default()
         };
+        state.tick(start + Duration::from_secs(10));
+        assert!(state.closing.is_none());
+        state.hover(false, start + Duration::from_secs(11));
+        state.hover(true, start + Duration::from_secs(14));
+        state.tick(start + Duration::from_secs(16));
+        assert!(state.closing.is_none());
+        let start = start + Duration::from_secs(17);
+        state.hover(false, start);
         state.tick(start + Duration::from_millis(3999));
         assert!(state.closing.is_none());
         state.tick(start + Duration::from_secs(4));
@@ -108,7 +115,7 @@ mod tests {
         let start = Instant::now();
         let mut state = State {
             expanded: true,
-            last_input: Some(start),
+            left_at: Some(start),
             draft: "reply".into(),
             ..State::default()
         };
@@ -182,10 +189,13 @@ impl CosmicNotifications {
                 live.alerts = alerts;
             }
             Action::Frame => live.tick(Instant::now()),
-            Action::Activity => live.last_input = Some(Instant::now()),
+            Action::Hover(id, inside) if live.id == Some(id) && live.expanded => {
+                live.hover(inside, Instant::now());
+            }
+            Action::Hover(..) => return Task::none(),
             Action::Expand => {
                 let now = Instant::now();
-                live.last_input = Some(now);
+                live.left_at = None;
                 live.opening = Some(now);
                 live.expanded = true;
             }
@@ -194,11 +204,9 @@ impl CosmicNotifications {
                 live.collapse(Instant::now());
             }
             Action::Seek(pos) => {
-                live.last_input = Some(Instant::now());
                 live.seek = Some(pos);
             }
             Action::SeekEnd => {
-                live.last_input = Some(Instant::now());
                 if let Some(p) = live.seek.take()
                     && let Some(m) = &live.alerts.media
                 {
@@ -219,7 +227,6 @@ impl CosmicNotifications {
                 }
             }
             Action::Draft(value) => {
-                live.last_input = Some(Instant::now());
                 if !live.sending {
                     live.draft = value
                 }
@@ -240,7 +247,6 @@ impl CosmicNotifications {
                 }
             }
             Action::Run(cmd) => {
-                live.last_input = Some(Instant::now());
                 live.run(cmd);
             }
         }
@@ -480,9 +486,10 @@ impl State {
             return Subscription::none();
         } else if self.opening.is_some() || self.closing.is_some() {
             16
-        } else if self.expanded {
+        } else if self.expanded && self.left_at.is_some() {
             100
-        } else if self.selected == Some(LiveKind::Media)
+        } else if !self.expanded
+            && self.selected == Some(LiveKind::Media)
             && self
                 .alerts
                 .media
@@ -494,6 +501,10 @@ impl State {
             return Subscription::none();
         };
         iced::time::every(Duration::from_millis(ms)).map(|_| Message::Live(Action::Frame))
+    }
+
+    fn hover(&mut self, inside: bool, now: Instant) {
+        self.left_at = if inside { None } else { Some(now) };
     }
 
     fn collapse(&mut self, now: Instant) {
@@ -519,9 +530,7 @@ impl State {
             && self.seek.is_none()
             && self.draft.is_empty()
             && !self.sending
-            && self
-                .last_input
-                .is_some_and(|t| now.duration_since(t) >= IDLE)
+            && self.left_at.is_some_and(|t| now.duration_since(t) >= IDLE)
         {
             self.collapse(now);
         }
@@ -662,11 +671,7 @@ impl State {
             .height(36)
         ]
         .spacing(10);
-        self.animate(
-            mouse_area(stack)
-                .on_move(|_| Message::Live(Action::Activity))
-                .into(),
-        )
+        self.animate(stack.into())
     }
 
     fn card(&self, kind: LiveKind) -> Element<'_, Message> {
