@@ -49,6 +49,14 @@ pub struct NotificationsConfig {
     pub max_timeout_normal: Option<u32>,
     /// Max time in milliseconds a low priority notification can be displayed before being removed.
     pub max_timeout_low: Option<u32>,
+    /// Whether notification popups are shown at all.
+    pub show_popups: bool,
+    /// Seconds a popup stays visible before auto-dismissing. 0 means never.
+    pub popup_timeout: u32,
+    /// Whether notification history is persisted across restarts.
+    pub keep_history: bool,
+    /// Normalized app keys whose notifications are dropped completely.
+    pub blocked_apps: Vec<String>,
 }
 
 impl Default for NotificationsConfig {
@@ -62,6 +70,10 @@ impl Default for NotificationsConfig {
             max_timeout_urgent: None,
             max_timeout_normal: Some(5000),
             max_timeout_low: Some(3000),
+            show_popups: true,
+            popup_timeout: 8,
+            keep_history: true,
+            blocked_apps: Vec::new(),
         }
     }
 }

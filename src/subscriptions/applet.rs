@@ -11,7 +11,7 @@ use zbus::{
     Connection, Guid, OwnedFd, connection::Builder, interface, object_server::SignalEmitter,
 };
 
-use super::notifications::Input;
+use super::notifications::{AppletCommand, Input};
 
 use anyhow::{Result, bail};
 use cosmic_notifications_config::DAEMON_NOTIFICATIONS_FD;
@@ -119,8 +119,17 @@ pub struct NotificationsApplet {
     tx: Sender<Input>,
 }
 
+async fn send_command(tx: &Sender<Input>, command: AppletCommand) -> zbus::fdo::Result<()> {
+    if let Err(err) = tx.send(Input::AppletCommand(command)).await {
+        tracing::error!("Failed to send applet command to channel: {err}");
+        return Err(zbus::fdo::Error::Failed(err.to_string()));
+    }
+    Ok(())
+}
+
 #[interface(name = "com.system76.NotificationsApplet")]
 impl NotificationsApplet {
+    /// Legacy per-notification signal. New applets use `state_changed`.
     #[zbus(signal)]
     pub async fn notify(
         signal_ctxt: &SignalEmitter<'_>,
@@ -134,19 +143,57 @@ impl NotificationsApplet {
         expire_timeout: i32,
     ) -> zbus::Result<()>;
 
+    /// Serialized [`cosmic_notifications_util::AppletState`].
+    #[zbus(signal)]
+    pub async fn state_changed(
+        signal_ctxt: &SignalEmitter<'_>,
+        state: &str,
+    ) -> zbus::Result<()>;
+
     pub async fn invoke_action(&self, id: u32, action: &str) -> zbus::fdo::Result<()> {
         tracing::trace!("Received action from applet {id} {action}");
-        let res = self
-            .tx
-            .send(Input::AppletActivated {
+        send_command(
+            &self.tx,
+            AppletCommand::Activate {
                 id,
                 action: action.parse().unwrap(),
-            })
-            .await;
-        if let Err(err) = res {
-            tracing::error!("Failed to send action invoke message to channel. {id}");
-            return Err(zbus::fdo::Error::Failed(err.to_string()));
-        }
-        Ok(())
+            },
+        )
+        .await
+    }
+
+    pub async fn mark_read(&self, id: u32) -> zbus::fdo::Result<()> {
+        send_command(&self.tx, AppletCommand::MarkRead(id)).await
+    }
+
+    pub async fn mark_all_read(&self) -> zbus::fdo::Result<()> {
+        send_command(&self.tx, AppletCommand::MarkAllRead).await
+    }
+
+    pub async fn reply(&self, id: u32, text: &str) -> zbus::fdo::Result<()> {
+        send_command(
+            &self.tx,
+            AppletCommand::Reply {
+                id,
+                text: text.to_string(),
+            },
+        )
+        .await
+    }
+
+    pub async fn dismiss(&self, id: u32) -> zbus::fdo::Result<()> {
+        send_command(&self.tx, AppletCommand::Dismiss(id)).await
+    }
+
+    pub async fn clear_all(&self) -> zbus::fdo::Result<()> {
+        send_command(&self.tx, AppletCommand::ClearAll).await
+    }
+
+    pub async fn set_center_open(&self, open: bool) -> zbus::fdo::Result<()> {
+        send_command(&self.tx, AppletCommand::SetCenterOpen(open)).await
+    }
+
+    pub async fn get_state(&self) -> zbus::fdo::Result<()> {
+        send_command(&self.tx, AppletCommand::RequestState).await
     }
 }

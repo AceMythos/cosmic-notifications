@@ -58,6 +58,19 @@ impl Notification {
                 "x" => i32::try_from(v).map(Hint::X).ok(),
                 "y" => i32::try_from(v).map(Hint::Y).ok(),
                 "urgency" => u8::try_from(v).map(Hint::Urgency).ok(),
+                "value" | "x-cosmic-progress" => value_as_f64(&v).map(|value| {
+                    Hint::Progress(value.clamp(0.0, 100.0).round() as u8)
+                }),
+                "ongoing" | "x-cosmic-ongoing" => bool::try_from(v).map(Hint::Ongoing).ok(),
+                "x-kde-reply-placeholder-text" => {
+                    String::try_from(v).map(Hint::ReplyPlaceholder).ok()
+                }
+                "x-kde-reply-submit-button-text" => {
+                    String::try_from(v).map(Hint::ReplySubmitText).ok()
+                }
+                "x-kde-reply-submit-button-icon-name" => {
+                    String::try_from(v).map(Hint::ReplySubmitIcon).ok()
+                }
                 "image-path" | "image_path" => String::try_from(v).ok().map(|s| {
                     Hint::Image(
                         url::Url::parse(&s)
@@ -171,6 +184,106 @@ impl Notification {
     pub fn duration_since(&self) -> Option<std::time::Duration> {
         SystemTime::now().duration_since(self.time).ok()
     }
+
+    pub fn has_inline_reply(&self) -> bool {
+        self.inline_reply_label().is_some()
+    }
+
+    pub fn inline_reply_label(&self) -> Option<&str> {
+        self.actions.iter().find_map(|(id, label)| match id {
+            ActionId::Custom(key) if key == "inline-reply" => Some(label.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn resident(&self) -> bool {
+        self.hints
+            .iter()
+            .any(|h| matches!(h, Hint::Resident(true)))
+    }
+
+    pub fn reply_placeholder(&self) -> Option<&str> {
+        self.hints.iter().find_map(|h| match h {
+            Hint::ReplyPlaceholder(s) => Some(s.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn reply_submit_text(&self) -> Option<&str> {
+        self.hints.iter().find_map(|h| match h {
+            Hint::ReplySubmitText(s) => Some(s.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn reply_submit_icon(&self) -> Option<&str> {
+        self.hints.iter().find_map(|h| match h {
+            Hint::ReplySubmitIcon(s) => Some(s.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn progress(&self) -> Option<u8> {
+        self.hints.iter().find_map(|h| match h {
+            Hint::Progress(p) => Some(*p),
+            _ => None,
+        })
+    }
+
+    pub fn ongoing_hint(&self) -> bool {
+        self.hints
+            .iter()
+            .any(|h| matches!(h, Hint::Ongoing(true)))
+    }
+
+    /// Stable per-app identity used for allow/block rules.
+    pub fn app_key(&self) -> String {
+        let raw = self
+            .desktop_entry()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.app_name.trim());
+        if raw.is_empty() {
+            "unknown".to_string()
+        } else {
+            raw.to_lowercase()
+        }
+    }
+
+    /// Human-readable app name for app lists.
+    pub fn app_display_name(&self) -> String {
+        let name = self.app_name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+        if let Some(entry) = self.desktop_entry().map(str::trim).filter(|s| !s.is_empty()) {
+            return entry.to_string();
+        }
+        "Unknown app".to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AppInfo {
+    pub key: String,
+    pub name: String,
+    pub icon: String,
+}
+
+#[cfg(feature = "zbus_notifications")]
+fn value_as_f64(value: &zbus::zvariant::Value<'_>) -> Option<f64> {
+    use zbus::zvariant::Value;
+    Some(match value {
+        Value::U8(v) => f64::from(*v),
+        Value::I16(v) => f64::from(*v),
+        Value::U16(v) => f64::from(*v),
+        Value::I32(v) => f64::from(*v),
+        Value::U32(v) => f64::from(*v),
+        Value::I64(v) => *v as f64,
+        Value::U64(v) => *v as f64,
+        Value::F64(v) => *v,
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -214,6 +327,12 @@ pub enum Hint {
     Urgency(u8),
     X(i32),
     Y(i32),
+    /// Progress percentage, 0-100.
+    Progress(u8),
+    Ongoing(bool),
+    ReplyPlaceholder(String),
+    ReplySubmitText(String),
+    ReplySubmitIcon(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -236,4 +355,76 @@ pub enum CloseReason {
     Dismissed = 2,
     CloseNotification = 3,
     Undefined = 4,
+}
+
+pub const MAX_POPUPS: usize = 3;
+pub const MAX_HISTORY: usize = 200;
+pub const DEFAULT_POPUP_TIMEOUT_SECS: u32 = 8;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NotificationRecord {
+    pub notification: Notification,
+    pub read: bool,
+    /// Whether this notification replaced an existing entry and is still unread.
+    pub updated: bool,
+    pub reply_text: Option<String>,
+    /// Progress percentage, 0-100.
+    pub progress: Option<u8>,
+    pub ongoing: bool,
+}
+
+impl NotificationRecord {
+    pub fn new(notification: Notification) -> Self {
+        let progress = notification.progress();
+        let ongoing = notification.ongoing_hint() || progress.is_some();
+        Self {
+            notification,
+            read: ongoing,
+            updated: false,
+            reply_text: None,
+            progress,
+            ongoing,
+        }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.notification.id
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppletState {
+    pub do_not_disturb: bool,
+    pub show_popups: bool,
+    pub popup_timeout: u32,
+    pub keep_history: bool,
+    #[serde(default)]
+    pub blocked_apps: Vec<String>,
+    #[serde(default)]
+    pub apps: Vec<AppInfo>,
+    pub notifications: Vec<NotificationRecord>,
+}
+
+impl Default for AppletState {
+    fn default() -> Self {
+        Self {
+            do_not_disturb: false,
+            show_popups: true,
+            popup_timeout: DEFAULT_POPUP_TIMEOUT_SECS,
+            keep_history: true,
+            blocked_apps: Vec::new(),
+            apps: Vec::new(),
+            notifications: Vec::new(),
+        }
+    }
+}
+
+impl AppletState {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    pub fn from_json(json: &str) -> Option<Self> {
+        serde_json::from_str(json).ok()
+    }
 }

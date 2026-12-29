@@ -175,7 +175,8 @@ impl Machine<Waiting> {
                     }
                     Input::CloseNotification(id) => {
                         _ = self.output.send(Event::CloseNotification(id)).await;
-
+                    }
+                    Input::Replied(id, text) => {
                         let object_server = conns.notifications.object_server();
                         let Ok(iface_ref) = object_server
                             .interface::<_, Notifications>("/org/freedesktop/Notifications")
@@ -184,13 +185,13 @@ impl Machine<Waiting> {
                             continue;
                         };
                         if let Err(err) =
-                            Notifications::notification_closed(iface_ref.signal_emitter(), id, 3)
+                            Notifications::notification_replied(iface_ref.signal_emitter(), id, &text)
                                 .await
                         {
-                            error!("Failed to signal close notification {}", err);
+                            error!("Failed to signal reply for notification {id}: {err}");
                         }
                     }
-                    Input::Dismissed(id) => {
+                    Input::BroadcastState(state) => {
                         let object_server = conns.notifications.object_server();
                         let Ok(iface_ref) = object_server
                             .interface::<_, Notifications>("/org/freedesktop/Notifications")
@@ -198,12 +199,37 @@ impl Machine<Waiting> {
                         else {
                             continue;
                         };
-                        if let Err(err) =
-                            Notifications::notification_closed(iface_ref.signal_emitter(), id, 2)
-                                .await
-                        {
-                            error!("Failed to signal dismissed notification {}", err);
+                        let iface = iface_ref.get().await;
+                        let mut applets = iface.2.lock().await;
+                        let mut new_conns = Vec::with_capacity(applets.len());
+                        for c in applets.drain(..) {
+                            let object_server = c.object_server();
+                            let Ok(Ok(iface_ref)) = tokio::time::timeout(
+                                tokio::time::Duration::from_millis(100),
+                                object_server.interface::<_, NotificationsApplet>(
+                                    "/com/system76/NotificationsApplet",
+                                ),
+                            )
+                            .await
+                            else {
+                                continue;
+                            };
+                            match tokio::time::timeout(
+                                tokio::time::Duration::from_millis(500),
+                                NotificationsApplet::state_changed(
+                                    iface_ref.signal_emitter(),
+                                    &state,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Err(err)) => error!("Failed to broadcast state to applet: {err}"),
+                                Err(err) => error!("Failed to broadcast state to applet: {err}"),
+                                Ok(_) => {}
+                            }
+                            new_conns.push(c);
                         }
+                        *applets = new_conns;
                     }
                     Input::AppletConn(c) => {
                         let object_server = conns.notifications.object_server();
@@ -214,16 +240,15 @@ impl Machine<Waiting> {
                             continue;
                         };
                         iface_ref.get().await.2.lock().await.push(c);
+                        _ = self.output.send(Event::AppletConnected).await;
                     }
-                    Input::AppletActivated { id, action } => {
+                    Input::AppletCommand(command) => {
                         if let Err(err) = self
                             .output
-                            .send(Event::AppletActivated { id, action })
+                            .send(Event::AppletCommand(command))
                             .await
                         {
-                            tracing::error!(
-                                "Failed to send activation action for {id} to subscription channel {err}"
-                            );
+                            tracing::error!("Failed to send applet command to app: {err}");
                         }
                     }
                 }
@@ -236,21 +261,31 @@ impl Machine<Waiting> {
 }
 
 #[derive(Debug, Clone)]
+pub enum AppletCommand {
+    Activate { id: u32, action: ActionId },
+    Reply { id: u32, text: String },
+    MarkRead(u32),
+    MarkAllRead,
+    Dismiss(u32),
+    ClearAll,
+    SetCenterOpen(bool),
+    RequestState,
+}
+
+#[derive(Debug, Clone)]
 pub enum Input {
     Activated {
         token: String,
         id: u32,
         action: String,
     },
-    AppletActivated {
-        id: u32,
-        action: ActionId,
-    },
+    AppletCommand(AppletCommand),
     Notification(Notification),
     Replace(Notification),
     CloseNotification(u32),
     Closed(u32, CloseReason),
-    Dismissed(u32),
+    Replied(u32, String),
+    BroadcastState(String),
     AppletConn(Connection),
 }
 
@@ -260,7 +295,8 @@ pub enum Event {
     Notification(Notification),
     Replace(Notification),
     CloseNotification(u32),
-    AppletActivated { id: u32, action: ActionId },
+    AppletCommand(AppletCommand),
+    AppletConnected,
 }
 
 pub fn notifications() -> Subscription<Event> {
@@ -305,6 +341,7 @@ impl Notifications {
             "icon-static",
             "persistence",
             "actions",
+            "inline-reply",
             // TODO support these
             "action-icons",
             "body-markup",
@@ -449,6 +486,14 @@ impl Notifications {
         signal_ctxt: &SignalEmitter<'_>,
         id: u32,
         activation_token: &str,
+    ) -> zbus::Result<()>;
+
+    /// Non-standard KDE extension: emitted when the user sends an inline reply.
+    #[zbus(signal)]
+    async fn notification_replied(
+        signal_ctxt: &SignalEmitter<'_>,
+        id: u32,
+        text: &str,
     ) -> zbus::Result<()>;
 
     /// id	UINT32	The ID of the notification that was closed.
