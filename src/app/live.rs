@@ -8,9 +8,90 @@ use cosmic::iced::widget::{column, slider};
 use std::rc::Rc;
 
 const IDLE: Duration = Duration::from_secs(2);
-const OPEN: Duration = Duration::from_millis(320);
-const CLOSE: Duration = Duration::from_millis(280);
+const OPEN: Duration = Duration::from_millis(280);
+const CLOSE: Duration = Duration::from_millis(220);
 const WIDTH: f32 = 396.0;
+const COMPACT_HEIGHT: u32 = 38;
+const COMPACT_RADIUS: u32 = 19;
+const EXPANDED_RADIUS: u32 = 28;
+
+#[derive(Clone, Copy)]
+struct Palette {
+    on: Color,
+    muted: Color,
+    soft: Color,
+    inverse: Color,
+    accent: Color,
+    accent_hover: Color,
+    accent_pressed: Color,
+    on_accent: Color,
+    control: Color,
+    control_hover: Color,
+    control_pressed: Color,
+    subtle: Color,
+    is_dark: bool,
+}
+
+impl Palette {
+    fn from_theme(theme: &cosmic::Theme) -> Self {
+        let cosmic = theme.cosmic();
+        let surface = cosmic.background(theme.transparent);
+        let on = Color::from(surface.on);
+        Self {
+            on,
+            muted: alpha(on, 0.64),
+            soft: alpha(on, 0.82),
+            inverse: if cosmic.is_dark {
+                Color::from_rgb8(12, 12, 14)
+            } else {
+                Color::WHITE
+            },
+            accent: Color::from(cosmic.accent.base),
+            accent_hover: Color::from(cosmic.accent.hover),
+            accent_pressed: Color::from(cosmic.accent.pressed),
+            on_accent: Color::from(cosmic.accent.on),
+            control: alpha(on, 0.09),
+            control_hover: alpha(on, 0.15),
+            control_pressed: alpha(on, 0.22),
+            subtle: alpha(on, 0.06),
+            is_dark: cosmic.is_dark,
+        }
+    }
+
+    fn tint(self, kind: LiveKind) -> Color {
+        let tint = match kind {
+            LiveKind::Timer | LiveKind::Transfer => Color::from_rgb8(105, 170, 255),
+            LiveKind::Message => Color::from_rgb8(145, 229, 178),
+            LiveKind::Pairing => Color::from_rgb8(255, 194, 100),
+            LiveKind::Media => Color::from_rgb8(239, 169, 214),
+        };
+        if self.is_dark {
+            tint
+        } else {
+            Color::from_rgba(tint.r * 0.58, tint.g * 0.58, tint.b * 0.58, 1.0)
+        }
+    }
+}
+
+fn clamped_radius(desired: u32, size: (u32, u32)) -> u32 {
+    desired.min(size.0 / 2).min(size.1 / 2)
+}
+
+fn file_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.1} GB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} MB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.0} KB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Motion {
@@ -165,17 +246,19 @@ fn compact_badge(kind: LiveKind, alerts: &LiveAlerts) -> Option<String> {
 fn compact_width(kind: LiveKind, alerts: &LiveAlerts) -> u32 {
     let label = compact_label(kind, alerts);
     let badge = compact_badge(kind, alerts);
-    let (leading, trailing, label_size) = match kind {
-        LiveKind::Message => (23.0, 0.0, 13.0),
-        LiveKind::Media => (24.0, 25.0, 13.0),
-        LiveKind::Timer => (20.0, 0.0, 14.0),
-        LiveKind::Transfer | LiveKind::Pairing => (20.0, 0.0, 13.0),
+    let (leading, trailing, gaps, label_size) = match kind {
+        LiveKind::Message => (23.0, 0.0, 1.0, 13.0),
+        LiveKind::Media => (24.0, 17.0, 2.0, 13.0),
+        LiveKind::Timer => (20.0, 0.0, 1.0, 14.0),
+        LiveKind::Transfer => (22.0, 0.0, 1.0, 13.0),
+        LiveKind::Pairing => (20.0, 0.0, 1.0, 13.0),
     };
-    let mut width = 24.0 + leading + 9.0 + text_width(&label, label_size) + trailing;
+    let mut width =
+        24.0 + leading + trailing + gaps * 9.0 + text_width(&label, label_size);
     if let Some(badge) = badge {
-        width += 7.0 + text_width(&badge, 11.0) + 14.0;
+        width += 9.0 + 14.0 + text_width(&badge, 11.0);
     }
-    (width.ceil() as u32).clamp(96, 300)
+    (width.ceil() as u32 + 2).clamp(96, 300)
 }
 
 fn expanded_height(kind: LiveKind, alerts: &LiveAlerts, reply_open: bool) -> u32 {
@@ -186,12 +269,12 @@ fn expanded_height(kind: LiveKind, alerts: &LiveAlerts, reply_open: bool) -> u32
             };
             let heading_lines = wrapped_lines(message_heading(m), 34, 2);
             let body_lines = wrapped_lines(message_body(m), 48, 5);
-            let mut height = 36 + 35 + 17 + heading_lines * 25;
+            let mut height = 40 + 40 + 17 + heading_lines * 25;
             if body_lines > 0 {
                 height += 5 + body_lines * 20;
             }
             if reply_open && !m.reply_id.is_empty() {
-                height += 14 + 42;
+                height += 14 + 43;
             } else {
                 let buttons = usize::from(!m.reply_id.is_empty()) + m.actions.len().min(3);
                 if buttons > 0 {
@@ -199,12 +282,12 @@ fn expanded_height(kind: LiveKind, alerts: &LiveAlerts, reply_open: bool) -> u32
                     height += 17 + rows * 34 + (rows - 1) * 7;
                 }
             }
-            height.max(150)
+            height.max(154)
         }
-        LiveKind::Media => 176,
-        LiveKind::Timer => 96,
-        LiveKind::Transfer => 100,
-        LiveKind::Pairing => 128,
+        LiveKind::Media => 178,
+        LiveKind::Timer => 100,
+        LiveKind::Transfer => 124,
+        LiveKind::Pairing => 132,
     }
 }
 
@@ -268,6 +351,22 @@ mod tests {
         assert!(!state.idle_due(start + IDLE));
         state.seek = None;
         assert!(state.idle_due(start + IDLE));
+    }
+
+    #[test]
+    fn corner_radius_never_exceeds_surface_dimensions() {
+        assert_eq!(clamped_radius(EXPANDED_RADIUS, (396, 178)), 28);
+        assert_eq!(clamped_radius(EXPANDED_RADIUS, (396, 48)), 24);
+        assert_eq!(clamped_radius(EXPANDED_RADIUS, (120, 36)), 18);
+        assert_eq!(clamped_radius(COMPACT_RADIUS, (120, 38)), 19);
+        assert_eq!(clamped_radius(EXPANDED_RADIUS, (396, 0)), 0);
+    }
+
+    #[test]
+    fn file_sizes_are_human_readable() {
+        assert_eq!(file_size(512), "512 B");
+        assert_eq!(file_size(2048), "2 KB");
+        assert_eq!(file_size(5 * 1024 * 1024), "5.0 MB");
     }
 }
 
@@ -454,7 +553,11 @@ impl CosmicNotifications {
                 .unwrap_or_else(Task::none);
         }
         let target = live.desired_size();
-        let radius = if live.expanded { 30 } else { 18 };
+        let desired_radius = if live.expanded {
+            EXPANDED_RADIUS
+        } else {
+            COMPACT_RADIUS
+        };
         let now = Instant::now();
         let keyboard = live.expanded;
         if let Some(id) = live.id {
@@ -470,13 +573,17 @@ impl CosmicNotifications {
                 live.target = target;
             }
             let size = live.current_size(now);
-            let mut radius_dirty = radius != live.radius;
-            if size != live.size {
+            let size_changed = size != live.size;
+            if size_changed {
                 live.size = size;
                 tasks.push(set_size(id, Some(size.0), Some(size.1)));
-                radius_dirty = true;
             }
-            if radius_dirty {
+            // The compositor rejects radii larger than half the live surface.
+            // Clamp every frame and resend alongside each size step: libcosmic
+            // only sees the new size after the configure round-trip, so relying
+            // on a radius change alone can leave the corner radius stale.
+            let radius = clamped_radius(desired_radius, size);
+            if size_changed || radius != live.radius {
                 live.radius = radius;
                 tasks.push(corner_radius(id, Some(corner_radius_for(radius))).discard());
             }
@@ -494,6 +601,7 @@ impl CosmicNotifications {
             return Task::batch(tasks);
         }
         let id = SurfaceId::unique();
+        let radius = clamped_radius(desired_radius, target);
         live.size = target;
         live.target = target;
         live.motion = None;
@@ -539,7 +647,8 @@ fn corner_radius_for(radius: u32) -> CornerRadius {
     }
 }
 
-fn panel_style(expanded: bool) -> cosmic::theme::Container<'static> {
+fn panel_style(radius: f32, expanded: bool) -> cosmic::theme::Container<'static> {
+    let radius = radius as u16;
     cosmic::theme::Container::custom(move |theme| {
         // Follow COSMIC's frosted system-interface material: translucent
         // when frosted glass is enabled, opaque otherwise, with the theme's
@@ -552,7 +661,7 @@ fn panel_style(expanded: bool) -> cosmic::theme::Container<'static> {
             border: Border {
                 width: 1.,
                 color: alpha(on, if expanded { 0.14 } else { 0.18 }),
-                radius: (if expanded { 30. } else { 18. }).into(),
+                radius: (radius as f32).into(),
             },
             shadow: Shadow {
                 color: alpha(Color::BLACK, if expanded { 0.32 } else { 0.22 }),
@@ -566,18 +675,14 @@ fn panel_style(expanded: bool) -> cosmic::theme::Container<'static> {
     })
 }
 
-fn tint(kind: LiveKind) -> Color {
-    match kind {
-        LiveKind::Timer | LiveKind::Transfer => Color::from_rgb8(105, 170, 255),
-        LiveKind::Message => Color::from_rgb8(145, 229, 178),
-        LiveKind::Pairing => Color::from_rgb8(255, 194, 100),
-        LiveKind::Media => Color::from_rgb8(239, 169, 214),
-    }
-}
-
-fn glyph_tile(kind: LiveKind, size: f32) -> Element<'static, Message> {
-    let tint = tint(kind);
-    iced_container(icon::from_name(kind.icon()).size((size * 0.56) as u16).symbolic(true))
+fn glyph_tile(
+    name: &'static str,
+    kind: LiveKind,
+    size: f32,
+    palette: Palette,
+) -> Element<'static, Message> {
+    let tint = palette.tint(kind);
+    iced_container(icon::from_name(name).size((size * 0.56) as u16).symbolic(true))
         .center(size)
         .class(cosmic::theme::Container::custom(move |_| {
             iced_container::Style {
@@ -594,7 +699,11 @@ fn glyph_tile(kind: LiveKind, size: f32) -> Element<'static, Message> {
         .into()
 }
 
-fn message_icon(m: &crate::live_alerts::MessageAlert, size: f32) -> Element<'_, Message> {
+fn message_icon(
+    m: &crate::live_alerts::MessageAlert,
+    size: f32,
+    palette: Palette,
+) -> Element<'_, Message> {
     if let Some(path) = &m.icon_path {
         return iced::widget::image(path.clone())
             .width(size)
@@ -613,12 +722,12 @@ fn message_icon(m: &crate::live_alerts::MessageAlert, size: f32) -> Element<'_, 
     iced_container(label_font(
         initial,
         size * 0.5,
-        Color::from_rgb8(20, 22, 25),
+        palette.inverse,
         cosmic::font::semibold(),
     ))
     .center(size)
     .class(cosmic::theme::Container::custom(move |_| iced_container::Style {
-        background: Some(Background::Color(Color::WHITE)),
+        background: Some(Background::Color(palette.on)),
         border: Border {
             radius: (size * 0.28).into(),
             ..Default::default()
@@ -639,30 +748,33 @@ fn circle_button(
     size: f32,
     primary: bool,
     subtle: bool,
+    palette: Palette,
 ) -> Element<'static, Message> {
     let active = if primary {
-        Color::WHITE
+        palette.on
     } else if subtle {
         Color::TRANSPARENT
     } else {
-        Color::from_rgb8(28, 28, 30)
+        palette.control
     };
     let hovered = if primary {
-        Color::from_rgb8(218, 218, 220)
+        alpha(palette.on, 0.88)
     } else if subtle {
-        alpha(Color::WHITE, 0.1)
+        alpha(palette.on, 0.10)
     } else {
-        Color::from_rgb8(48, 48, 51)
+        palette.control_hover
     };
     let pressed = if primary {
-        Color::from_rgb8(187, 187, 191)
+        alpha(palette.on, 0.78)
+    } else if subtle {
+        alpha(palette.on, 0.18)
     } else {
-        alpha(Color::WHITE, 0.18)
+        palette.control_pressed
     };
     let icon_color = if primary {
-        Color::from_rgb8(12, 12, 14)
+        palette.inverse
     } else {
-        alpha(Color::WHITE, 0.88)
+        alpha(palette.on, 0.92)
     };
     let style = move |background: Color, foreground: Color| button::Style {
         background: Some(Background::Color(background)),
@@ -696,20 +808,21 @@ fn action_button<'a>(
     primary: bool,
     icon: Option<&'static str>,
     action: Option<Message>,
+    palette: Palette,
 ) -> Element<'a, Message> {
     let (active, hovered, pressed, foreground) = if primary {
         (
-            Color::from_rgb8(162, 223, 186),
-            Color::from_rgb8(193, 244, 213),
-            Color::from_rgb8(140, 199, 167),
-            Color::from_rgb8(10, 38, 24),
+            palette.accent,
+            palette.accent_hover,
+            palette.accent_pressed,
+            palette.on_accent,
         )
     } else {
         (
-            Color::from_rgb8(36, 36, 38),
-            Color::from_rgb8(56, 56, 60),
-            Color::from_rgb8(68, 68, 73),
-            Color::from_rgb8(244, 244, 245),
+            palette.control,
+            palette.control_hover,
+            palette.control_pressed,
+            palette.on,
         )
     };
     let mut content = row![].spacing(6).align_y(Alignment::Center);
@@ -746,7 +859,9 @@ fn pager_control(
     total: usize,
     previous: Message,
     next: Message,
+    palette: Palette,
 ) -> Element<'static, Message> {
+    let background = palette.subtle;
     iced_container(
         row![
             circle_button(
@@ -755,21 +870,22 @@ fn pager_control(
                 Some(previous),
                 27.,
                 false,
-                true
+                true,
+                palette
             ),
             label(
                 format!("{} / {}", position + 1, total),
                 12.,
-                alpha(Color::WHITE, 0.72)
+                alpha(palette.on, 0.72),
             ),
-            circle_button("go-next-symbolic", "Next", Some(next), 27., false, true)
+            circle_button("go-next-symbolic", "Next", Some(next), 27., false, true, palette)
         ]
         .spacing(1)
         .align_y(Alignment::Center),
     )
     .padding([0, 2])
-    .class(cosmic::theme::Container::custom(|_| iced_container::Style {
-        background: Some(Background::Color(Color::from_rgb8(25, 25, 27))),
+    .class(cosmic::theme::Container::custom(move |_| iced_container::Style {
+        background: Some(Background::Color(background)),
         border: Border {
             radius: 16.0.into(),
             ..Default::default()
@@ -784,17 +900,18 @@ fn card_header<'a>(
     title: String,
     subtitle: String,
     controls: Vec<Element<'a, Message>>,
+    palette: Palette,
 ) -> Element<'a, Message> {
     let mut row = row![
         left,
         column![
-            label_font(title, 15., Color::WHITE, cosmic::font::semibold()),
-            label(subtitle, 12., alpha(Color::WHITE, 0.62))
+            label_font(title, 15., palette.on, cosmic::font::semibold()),
+            label(subtitle, 13., palette.muted)
         ]
         .spacing(2)
         .width(Length::Fill)
     ]
-    .spacing(11)
+    .spacing(12)
     .align_y(Alignment::Center);
     for control in controls {
         row = row.push(control);
@@ -820,7 +937,7 @@ fn paragraph<'a>(
         .into()
 }
 
-fn cover(m: &MediaAlert, size: f32) -> Element<'static, Message> {
+fn cover(m: &MediaAlert, size: f32, palette: Palette) -> Element<'static, Message> {
     if let Some(path) = &m.artwork {
         return iced::widget::image(path.clone())
             .width(size)
@@ -839,16 +956,12 @@ fn cover(m: &MediaAlert, size: f32) -> Element<'static, Message> {
     iced_container(label_font(
         monogram,
         size * 0.54,
-        Color::WHITE,
+        palette.on_accent,
         cosmic::font::semibold(),
     ))
     .center(size)
     .class(cosmic::theme::Container::custom(move |_| iced_container::Style {
-        background: Some(Background::Gradient(Gradient::Linear(
-            Linear::new(Radians(2.3))
-                .add_stop(0., Color::from_rgb8(202, 98, 130))
-                .add_stop(1., Color::from_rgb8(80, 45, 91)),
-        ))),
+        background: Some(Background::Color(palette.accent)),
         border: Border {
             radius: (size * 0.24).into(),
             ..Default::default()
@@ -858,13 +971,11 @@ fn cover(m: &MediaAlert, size: f32) -> Element<'static, Message> {
     .into()
 }
 
-fn rail(_: &cosmic::Theme) -> slider::Style {
+fn rail(theme: &cosmic::Theme) -> slider::Style {
+    let palette = Palette::from_theme(theme);
     slider::Style {
         rail: slider::Rail {
-            backgrounds: (
-                Color::from_rgb8(239, 181, 191).into(),
-                Color::from_rgb8(65, 65, 69).into(),
-            ),
+            backgrounds: (palette.accent.into(), alpha(palette.on, 0.18).into()),
             width: 5.,
             border: Border {
                 radius: 3.0.into(),
@@ -872,8 +983,8 @@ fn rail(_: &cosmic::Theme) -> slider::Style {
             },
         },
         handle: slider::Handle {
-            shape: slider::HandleShape::Circle { radius: 4. },
-            background: Color::WHITE.into(),
+            shape: slider::HandleShape::Circle { radius: 5. },
+            background: palette.on.into(),
             border_width: 0.,
             border_color: Color::TRANSPARENT,
         },
@@ -888,7 +999,7 @@ impl State {
         let width = self
             .selected
             .map_or(120, |kind| compact_width(kind, &self.alerts));
-        (width, 36)
+        (width, COMPACT_HEIGHT)
     }
 
     fn expanded_size(&self) -> (u32, u32) {
@@ -1052,13 +1163,17 @@ impl State {
             .map(|id| Message::Live(Action::Collapse(id)))
     }
 
-    fn pager(&self, kind: LiveKind) -> Option<Element<'_, Message>> {
+    fn pager(&self, kind: LiveKind, palette: Palette) -> Option<Element<'_, Message>> {
+        if kind == LiveKind::Message && self.reply_open {
+            return None;
+        }
         if kind == LiveKind::Message && self.alerts.message_count > 1 {
             return Some(pager_control(
                 self.alerts.message_index,
                 self.alerts.message_count,
                 run(Command::PreviousMessage),
                 run(Command::NextMessage),
+                palette,
             ));
         }
         let kinds = self.alerts.kinds();
@@ -1069,14 +1184,19 @@ impl State {
                 kinds.len(),
                 Message::Live(Action::Cycle(false)),
                 Message::Live(Action::Cycle(true)),
+                palette,
             ));
         }
         None
     }
 
-    fn message_controls(&self, m: &crate::live_alerts::MessageAlert) -> Vec<Element<'_, Message>> {
+    fn message_controls(
+        &self,
+        m: &crate::live_alerts::MessageAlert,
+        palette: Palette,
+    ) -> Vec<Element<'_, Message>> {
         let mut controls = Vec::new();
-        if let Some(pager) = self.pager(LiveKind::Message) {
+        if let Some(pager) = self.pager(LiveKind::Message, palette) {
             controls.push(pager);
         }
         if m.dismissable {
@@ -1093,6 +1213,7 @@ impl State {
                 30.,
                 false,
                 false,
+                palette,
             ));
         }
         controls.push(circle_button(
@@ -1102,6 +1223,7 @@ impl State {
             30.,
             false,
             false,
+            palette,
         ));
         controls
     }
@@ -1110,16 +1232,41 @@ impl State {
         let Some(kind) = self.selected else {
             return space::horizontal().into();
         };
+        let theme = cosmic::theme::active();
+        let palette = Palette::from_theme(&theme);
         let content: Element<'_, Message> = if !self.expanded {
-            self.compact(kind)
+            self.compact(kind, palette)
         } else {
-            self.card(kind)
+            self.card(kind, palette)
+        };
+        // Lay the card out at its full target size and let the shrinking
+        // surface clip it. Re-laying out the content at every animation frame
+        // squashes text and controls.
+        let (fixed_width, fixed_height) = if self.expanded {
+            self.expanded_size()
+        } else {
+            self.compact_size()
         };
         let animated = self.animate(content);
-        let panel = iced_container(animated)
+        let stage = iced_container(animated)
+            .width(Length::Fixed(fixed_width as f32))
+            .height(Length::Fixed(fixed_height as f32))
+            .clip(true);
+        let desired_radius = if self.expanded {
+            EXPANDED_RADIUS
+        } else {
+            COMPACT_RADIUS
+        };
+        let radius = if self.radius > 0 {
+            self.radius
+        } else {
+            desired_radius
+        };
+        let panel = iced_container(stage)
             .width(Length::Fill)
             .height(Length::Fill)
-            .class(panel_style(self.expanded));
+            .clip(true)
+            .class(panel_style(radius as f32, self.expanded));
         let area = if !self.expanded {
             mouse_area(panel)
                 .on_press(Message::Live(Action::Expand))
@@ -1143,7 +1290,7 @@ impl State {
         area.into()
     }
 
-    fn compact(&self, kind: LiveKind) -> Element<'_, Message> {
+    fn compact(&self, kind: LiveKind, palette: Palette) -> Element<'_, Message> {
         let a = &self.alerts;
         let label = compact_label(kind, a);
         let badge = compact_badge(kind, a);
@@ -1151,20 +1298,25 @@ impl State {
         match kind {
             LiveKind::Message => {
                 if let Some(m) = a.message.as_ref() {
-                    row = row.push(message_icon(m, 23.));
+                    row = row.push(message_icon(m, 23., palette));
                 }
                 row = row.push(label_font(
                     label,
                     13.,
-                    Color::WHITE,
+                    palette.on,
                     cosmic::font::semibold(),
                 ));
             }
             LiveKind::Media => {
                 if let Some(m) = a.media.as_ref() {
-                    row = row.push(cover(m, 24.));
+                    row = row.push(cover(m, 24., palette));
                 }
-                row = row.push(label_font(label, 13., Color::WHITE, cosmic::font::semibold()));
+                row = row.push(label_font(
+                    label,
+                    13.,
+                    palette.on,
+                    cosmic::font::semibold(),
+                ));
                 row = row.push(icon::from_name("audio-x-generic-symbolic").size(17).symbolic(true));
             }
             LiveKind::Timer => {
@@ -1172,30 +1324,42 @@ impl State {
                 row = row.push(label_font(
                     label,
                     14.,
-                    Color::from_rgb8(105, 170, 255),
+                    palette.tint(LiveKind::Timer),
                     cosmic::font::semibold(),
                 ));
             }
             LiveKind::Transfer => {
-                row = row.push(glyph_tile(kind, 22.));
-                row = row.push(label_font(label, 13., Color::WHITE, cosmic::font::semibold()));
+                row = row.push(glyph_tile(kind.icon(), kind, 22., palette));
+                row = row.push(label_font(
+                    label,
+                    13.,
+                    palette.on,
+                    cosmic::font::semibold(),
+                ));
             }
             LiveKind::Pairing => {
                 row = row.push(icon::from_name("phone-symbolic").size(20).symbolic(true));
-                row = row.push(label_font(label, 13., Color::WHITE, cosmic::font::semibold()));
+                row = row.push(label_font(
+                    label,
+                    13.,
+                    palette.on,
+                    cosmic::font::semibold(),
+                ));
             }
         }
         if let Some(badge) = badge {
+            let foreground = alpha(palette.on, 0.86);
+            let background = alpha(palette.on, 0.12);
             row = row.push(
                 iced_container(label_font(
                     badge,
                     11.,
-                    alpha(Color::WHITE, 0.86),
+                    foreground,
                     cosmic::font::semibold(),
                 ))
                 .padding([3, 7])
-                .class(cosmic::theme::Container::custom(|_| iced_container::Style {
-                    background: Some(Background::Color(Color::from_rgb8(41, 41, 44))),
+                .class(cosmic::theme::Container::custom(move |_| iced_container::Style {
+                    background: Some(Background::Color(background)),
                     border: Border {
                         radius: 14.0.into(),
                         ..Default::default()
@@ -1212,29 +1376,30 @@ impl State {
             .into()
     }
 
-    fn card(&self, kind: LiveKind) -> Element<'_, Message> {
+    fn card(&self, kind: LiveKind, palette: Palette) -> Element<'_, Message> {
         let a = &self.alerts;
-        let white = Color::WHITE;
-        let gray = alpha(white, 0.62);
+        let on = palette.on;
+        let gray = palette.muted;
         match kind {
             LiveKind::Message => {
                 let m = a.message.as_ref().unwrap();
-                let mut controls = self.message_controls(m);
+                let mut controls = self.message_controls(m, palette);
                 let header = card_header(
-                    message_icon(m, 35.),
+                    message_icon(m, 36., palette),
                     short(&m.app_name, 24),
                     short(&m.device_name, 28),
                     std::mem::take(&mut controls),
+                    palette,
                 );
                 let mut card = column![header]
                     .spacing(0)
                     .width(Length::Fill)
-                    .padding([17, 19, 19, 19]);
+                    .padding([20, 20, 20, 20]);
                 card = card.push(space::vertical().height(17));
                 card = card.push(label_font(
                     short(message_heading(m), 80),
                     19.,
-                    white,
+                    on,
                     cosmic::font::semibold(),
                 ));
                 let body = message_body(m);
@@ -1243,7 +1408,7 @@ impl State {
                     card = card.push(paragraph(
                         short(body, 180),
                         14.,
-                        Color::from_rgb8(210, 210, 214),
+                        palette.soft,
                         cosmic::font::Font::default(),
                         5,
                     ));
@@ -1264,30 +1429,47 @@ impl State {
                     )
                     .on_input(|s| Message::Live(Action::Draft(s)))
                     .on_submit(move |_| submit.clone())
-                    .width(Length::Fill);
+                    .padding([8, 0])
+                    .size(14.0)
+                    .width(Length::Fill)
+                    .style(cosmic::theme::TextInput::Inline);
                     let can_send = !self.draft.trim().is_empty() && !self.sending;
+                    let form = row![
+                        input,
+                        action_button(
+                            "Cancel",
+                            false,
+                            None,
+                            Some(Message::Live(Action::Reply(false))),
+                            palette
+                        ),
+                        circle_button(
+                            "mail-send-symbolic",
+                            "Send",
+                            can_send.then_some(send),
+                            34.,
+                            true,
+                            false,
+                            palette
+                        ),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center);
+                    let form_background = alpha(on, 0.07);
                     card = card.push(
-                        row![
-                            input,
-                            circle_button(
-                                "mail-send-symbolic",
-                                "Send",
-                                can_send.then_some(send),
-                                34.,
-                                true,
-                                false,
-                            ),
-                            circle_button(
-                                "window-close-symbolic",
-                                "Cancel reply",
-                                Some(Message::Live(Action::Reply(false))),
-                                34.,
-                                false,
-                                false,
-                            ),
-                        ]
-                        .spacing(7)
-                        .align_y(Alignment::Center),
+                        iced_container(form)
+                            .padding([4, 4, 4, 15])
+                            .width(Length::Fill)
+                            .class(cosmic::theme::Container::custom(move |_| {
+                                iced_container::Style {
+                                    background: Some(Background::Color(form_background)),
+                                    border: Border {
+                                        radius: 22.0.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }
+                            })),
                     );
                 } else {
                     let act = |action| {
@@ -1306,6 +1488,7 @@ impl State {
                             true,
                             Some("mail-reply-all-symbolic"),
                             Some(Message::Live(Action::Reply(true))),
+                            palette
                         ));
                         any = true;
                     }
@@ -1315,6 +1498,7 @@ impl State {
                             false,
                             None,
                             Some(act(Some(action.clone()))),
+                            palette
                         ));
                         any = true;
                     }
@@ -1328,7 +1512,7 @@ impl State {
             LiveKind::Timer => {
                 let t = a.timer.as_ref().unwrap();
                 let mut controls = Vec::new();
-                if let Some(pager) = self.pager(kind) {
+                if let Some(pager) = self.pager(kind, palette) {
                     controls.push(pager);
                 }
                 if let Some(unit_name) = &t.unit_name {
@@ -1339,6 +1523,7 @@ impl State {
                         Some(run(Command::StopTimer {
                             unit_name: unit_name.clone(),
                         })),
+                        palette
                     ));
                 }
                 controls.push(circle_button(
@@ -1348,15 +1533,16 @@ impl State {
                     30.,
                     false,
                     false,
+                    palette
                 ));
                 let mut row = row![].spacing(12).align_y(Alignment::Center);
-                row = row.push(glyph_tile(kind, 42.));
+                row = row.push(glyph_tile(kind.icon(), kind, 42., palette));
                 row = row.push(
                     column![
                         label_font(
                             stamp(t.remaining().as_secs_f64().ceil() as u64),
                             30.,
-                            Color::from_rgb8(135, 197, 255),
+                            palette.tint(LiveKind::Timer),
                             cosmic::font::semibold()
                         ),
                         label(short(&t.description, 38), 12., gray)
@@ -1368,7 +1554,7 @@ impl State {
                     row = row.push(control);
                 }
                 iced_container(row)
-                    .padding([17, 19, 19, 19])
+                    .padding([20, 20, 20, 20])
                     .width(Length::Fill)
                     .into()
             }
@@ -1376,7 +1562,7 @@ impl State {
                 let m = a.media.as_ref().unwrap();
                 let player = || m.player.clone();
                 let mut controls = Vec::new();
-                if let Some(pager) = self.pager(kind) {
+                if let Some(pager) = self.pager(kind, palette) {
                     controls.push(pager);
                 }
                 controls.push(circle_button(
@@ -1386,12 +1572,13 @@ impl State {
                     30.,
                     false,
                     false,
+                    palette,
                 ));
                 let source = m
                     .identity
                     .replace(" - ", " · ");
                 let header = card_header(
-                    cover(m, 54.),
+                    cover(m, 52., palette),
                     short(
                         if m.title.is_empty() {
                             &m.identity
@@ -1402,11 +1589,12 @@ impl State {
                     ),
                     short(&source, 38),
                     controls,
+                    palette,
                 );
                 let mut card = column![header]
                     .spacing(0)
                     .width(Length::Fill)
-                    .padding([17, 19, 19, 19]);
+                    .padding([20, 20, 20, 20]);
                 if m.length_us > 0 {
                     card = card.push(space::vertical().height(14));
                     let pos = self.seek.unwrap_or(
@@ -1424,17 +1612,21 @@ impl State {
                             })
                             .into()
                     } else {
-                        determinate_linear(pos).width(Length::Fill).girth(5.).into()
+                        determinate_linear(pos).width(Length::Fill).girth(4.).into()
                     };
                     card = card.push(
                         row![
                             label(
                                 stamp((pos as f64 * m.length_us as f64) as u64 / 1_000_000),
                                 12.,
-                                Color::from_rgb8(190, 190, 196)
+                                alpha(on, 0.72)
                             ),
                             bar,
-                            label(stamp(m.length_us as u64 / 1_000_000), 12., Color::from_rgb8(190, 190, 196))
+                            label(
+                                stamp(m.length_us as u64 / 1_000_000),
+                                12.,
+                                alpha(on, 0.72)
+                            )
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
@@ -1449,7 +1641,8 @@ impl State {
                             .then(|| run(Command::MediaPrevious { player: player() })),
                         42.,
                         false,
-                        true
+                        true,
+                        palette
                     ),
                     circle_button(
                         if m.is_playing() {
@@ -1460,9 +1653,10 @@ impl State {
                         if m.is_playing() { "Pause" } else { "Play" },
                         m.can_toggle
                             .then(|| run(Command::MediaPlayPause { player: player() })),
-                        42.,
+                        44.,
                         true,
-                        false
+                        false,
+                        palette
                     ),
                     circle_button(
                         "media-skip-forward-symbolic",
@@ -1470,7 +1664,8 @@ impl State {
                         m.can_next.then(|| run(Command::MediaNext { player: player() })),
                         42.,
                         false,
-                        true
+                        true,
+                        palette
                     )
                 ]
                 .spacing(19)
@@ -1481,7 +1676,7 @@ impl State {
             LiveKind::Transfer => {
                 let t = a.transfer.as_ref().unwrap();
                 let mut controls = Vec::new();
-                if let Some(pager) = self.pager(kind) {
+                if let Some(pager) = self.pager(kind, palette) {
                     controls.push(pager);
                 }
                 controls.push(circle_button(
@@ -1491,43 +1686,75 @@ impl State {
                     30.,
                     false,
                     false,
+                    palette,
                 ));
                 let status = match t.state {
-                    TransferState::Active => format!("{}% · {}", t.percent, t.device_name),
-                    TransferState::Done => format!("Complete · {}", t.device_name),
+                    TransferState::Active => {
+                        if t.outgoing {
+                            format!("Sending · {}% · {}", t.percent, t.device_name)
+                        } else {
+                            format!("{}% · {}", t.percent, t.device_name)
+                        }
+                    }
+                    TransferState::Done => {
+                        let verb = if t.outgoing { "Sent" } else { "Complete" };
+                        format!("{verb} · {}", t.device_name)
+                    }
                     TransferState::Failed => {
                         t.error.clone().unwrap_or_else(|| "Transfer failed".into())
                     }
                 };
+                let icon_name = if t.outgoing {
+                    "document-send-symbolic"
+                } else {
+                    "folder-download-symbolic"
+                };
                 let header = card_header(
-                    glyph_tile(kind, 35.),
+                    glyph_tile(icon_name, kind, 36., palette),
                     short(
                         if t.file_name.is_empty() {
-                            kind.label()
+                            if t.outgoing { "File" } else { kind.label() }
                         } else {
                             &t.file_name
                         },
                         27,
                     ),
-                    short(&status, 38),
+                    short(&status, 40),
                     controls,
+                    palette,
                 );
                 let mut card = column![header]
                     .spacing(0)
                     .width(Length::Fill)
-                    .padding([17, 19, 19, 19]);
-                card = card.push(space::vertical().height(14));
+                    .padding([20, 20, 20, 20]);
+                card = card.push(space::vertical().height(12));
                 card = card.push(
                     determinate_linear(t.percent as f32 / 100.)
                         .width(Length::Fill)
-                        .girth(7.),
+                        .girth(4.),
+                );
+                card = card.push(space::vertical().height(8));
+                let details = if t.total > 0 {
+                    format!("{} of {}", file_size(t.transferred), file_size(t.total))
+                } else if t.outgoing {
+                    "Sending file…".into()
+                } else {
+                    "Receiving file…".into()
+                };
+                card = card.push(
+                    row![
+                        label(details, 12., gray),
+                        space::horizontal(),
+                        label(format!("{}%", t.percent), 12., gray),
+                    ]
+                    .align_y(Alignment::Center),
                 );
                 card.into()
             }
             LiveKind::Pairing => {
                 let request = a.pairing.as_ref().unwrap();
                 let mut controls = Vec::new();
-                if let Some(pager) = self.pager(kind) {
+                if let Some(pager) = self.pager(kind, palette) {
                     controls.push(pager);
                 }
                 controls.push(circle_button(
@@ -1537,6 +1764,7 @@ impl State {
                     30.,
                     false,
                     false,
+                    palette,
                 ));
                 let decide = |accept| {
                     run(Command::Pair {
@@ -1545,20 +1773,21 @@ impl State {
                     })
                 };
                 let header = card_header(
-                    glyph_tile(kind, 35.),
+                    glyph_tile(kind.icon(), kind, 36., palette),
                     format!("Pair with {}?", short(&request.name, 22)),
                     "KDE Connect".into(),
                     controls,
+                    palette,
                 );
                 let mut card = column![header]
                     .spacing(0)
                     .width(Length::Fill)
-                    .padding([17, 19, 19, 19]);
+                    .padding([20, 20, 20, 20]);
                 card = card.push(space::vertical().height(17));
                 card = card.push(
                     row![
-                        action_button("Accept", true, None, Some(decide(true))),
-                        action_button("Decline", false, None, Some(decide(false))),
+                        action_button("Accept", true, None, Some(decide(true)), palette),
+                        action_button("Decline", false, None, Some(decide(false)), palette),
                     ]
                     .spacing(7),
                 );

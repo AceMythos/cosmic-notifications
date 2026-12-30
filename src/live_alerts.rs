@@ -119,6 +119,7 @@ pub struct TransferAlert {
     pub device_id: String,
     pub device_name: String,
     pub file_name: String,
+    pub outgoing: bool,
     pub transferred: u64,
     pub total: u64,
     pub percent: i32,
@@ -253,6 +254,14 @@ enum Internal {
         device_id: String,
         transfer_id: String,
         error: String,
+    },
+    UploadStatus {
+        device_id: String,
+        transfer_id: String,
+        file_name: String,
+        transferred: u64,
+        total: u64,
+        state: String,
     },
 }
 
@@ -458,6 +467,7 @@ impl Watcher {
                         device_id,
                         device_name,
                         file_name,
+                        outgoing: false,
                         transferred: 0,
                         total,
                         percent: 0,
@@ -502,6 +512,7 @@ impl Watcher {
                             device_id,
                             device_name,
                             file_name: String::new(),
+                            outgoing: false,
                             transferred,
                             total,
                             percent,
@@ -540,6 +551,7 @@ impl Watcher {
                             device_id,
                             device_name,
                             file_name: String::new(),
+                            outgoing: false,
                             transferred: 0,
                             total: 0,
                             percent: 100,
@@ -574,6 +586,7 @@ impl Watcher {
                             device_id,
                             device_name,
                             file_name: String::new(),
+                            outgoing: false,
                             transferred: 0,
                             total: 0,
                             percent: 0,
@@ -582,6 +595,78 @@ impl Watcher {
                             error: Some(error),
                             started_at: Instant::now(),
                             finished_at: Some(Instant::now()),
+                        },
+                    );
+                }
+            }
+            Internal::UploadStatus {
+                device_id,
+                transfer_id,
+                file_name,
+                transferred,
+                total,
+                state,
+            } => {
+                let now = Instant::now();
+                let device_name = self
+                    .device_names
+                    .get(&device_id)
+                    .cloned()
+                    .unwrap_or_else(|| device_id.clone());
+                let percent = if total > 0 {
+                    (u128::from(transferred.min(total)) * 100 / u128::from(total)) as i32
+                } else {
+                    0
+                };
+                let next_state = match state.as_str() {
+                    "sent" => TransferState::Done,
+                    "failed" => TransferState::Failed,
+                    _ => TransferState::Active,
+                };
+                if let Some(transfer) = self.transfers.get_mut(&transfer_id) {
+                    transfer.outgoing = true;
+                    transfer.device_name = device_name.clone();
+                    if transfer.file_name.is_empty() && !file_name.is_empty() {
+                        transfer.file_name = file_name;
+                    }
+                    transfer.transferred = transferred;
+                    if total > 0 {
+                        transfer.total = total;
+                    }
+                    transfer.percent = percent;
+                    transfer.state = next_state;
+                    match next_state {
+                        TransferState::Active => {}
+                        TransferState::Done => {
+                            transfer.percent = 100;
+                            if transfer.total > 0 {
+                                transfer.transferred = transfer.total;
+                            }
+                            transfer.finished_at = Some(now);
+                        }
+                        TransferState::Failed => {
+                            transfer.error = Some("Upload failed".into());
+                            transfer.finished_at = Some(now);
+                        }
+                    }
+                } else {
+                    self.transfers.insert(
+                        transfer_id.clone(),
+                        TransferAlert {
+                            transfer_id,
+                            device_id,
+                            device_name,
+                            file_name,
+                            outgoing: true,
+                            transferred,
+                            total,
+                            percent: if next_state == TransferState::Done { 100 } else { percent },
+                            state: next_state,
+                            destination: None,
+                            error: (next_state == TransferState::Failed)
+                                .then(|| "Upload failed".into()),
+                            started_at: now,
+                            finished_at: (next_state != TransferState::Active).then_some(now),
                         },
                     );
                 }
@@ -902,6 +987,33 @@ fn spawn_share_listener(tx: Sender<Internal>) {
                             transfer_id,
                             error,
                         }),
+                    "uploadStatus" => {
+                        let body = message.body();
+                        body.deserialize::<(String, u64, u64, String, String)>()
+                            .map(|(transfer_id, transferred, total, state, file_name)| {
+                                (transfer_id, transferred, total, state, file_name)
+                            })
+                            .or_else(|_| {
+                                body.deserialize::<(String, u64, u64, String)>().map(
+                                    |(transfer_id, transferred, total, state)| {
+                                        (transfer_id, transferred, total, state, String::new())
+                                    },
+                                )
+                            })
+                            .ok()
+                            .map(
+                                |(transfer_id, transferred, total, state, file_name)| {
+                                    Internal::UploadStatus {
+                                        device_id: device_id.to_string(),
+                                        transfer_id,
+                                        file_name,
+                                        transferred,
+                                        total,
+                                        state,
+                                    }
+                                },
+                            )
+                    }
                     _ => None,
                 };
                 if let Some(internal) = internal
@@ -1543,6 +1655,59 @@ mod tests {
             Some(Instant::now() - TRANSFER_DONE_HOLD);
         watcher.prune_transfers();
         assert!(watcher.transfer().is_none());
+    }
+
+    #[test]
+    fn outgoing_upload_progress_tracks_name_and_completion() {
+        let mut watcher = Watcher::new();
+        watcher.handle_internal(Internal::UploadStatus {
+            device_id: "abc".into(),
+            transfer_id: "token".into(),
+            file_name: "holiday.jpg".into(),
+            transferred: 0,
+            total: 1000,
+            state: "sending".into(),
+        });
+        watcher
+            .device_names
+            .insert("abc".into(), "Pixel".into());
+        watcher.handle_internal(Internal::UploadStatus {
+            device_id: "abc".into(),
+            transfer_id: "token".into(),
+            file_name: "holiday.jpg".into(),
+            transferred: 250,
+            total: 1000,
+            state: "sending".into(),
+        });
+        let active = watcher.transfer().unwrap();
+        assert!(active.outgoing);
+        assert_eq!(active.device_name, "Pixel");
+        assert_eq!(active.file_name, "holiday.jpg");
+        assert_eq!(active.percent, 25);
+        assert_eq!(active.state, TransferState::Active);
+        watcher.handle_internal(Internal::UploadStatus {
+            device_id: "abc".into(),
+            transfer_id: "token".into(),
+            file_name: "holiday.jpg".into(),
+            transferred: 1000,
+            total: 1000,
+            state: "sent".into(),
+        });
+        let done = watcher.transfer().unwrap();
+        assert_eq!(done.state, TransferState::Done);
+        assert_eq!(done.percent, 100);
+        assert_eq!(done.transferred, 1000);
+        watcher.handle_internal(Internal::UploadStatus {
+            device_id: "abc".into(),
+            transfer_id: "token2".into(),
+            file_name: "broken.bin".into(),
+            transferred: 10,
+            total: 100,
+            state: "failed".into(),
+        });
+        let failed = watcher.transfer().unwrap();
+        assert_eq!(failed.state, TransferState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("Upload failed"));
     }
 
     fn message(device: &str, id: &str) -> MessageAlert {
