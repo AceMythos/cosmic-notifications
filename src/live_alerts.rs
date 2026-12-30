@@ -140,6 +140,7 @@ pub struct MessageAlert {
     pub reply_id: String,
     pub internal_id: String,
     pub actions: Vec<String>,
+    pub icon_path: Option<std::path::PathBuf>,
     pub dismissable: bool,
 }
 
@@ -156,6 +157,7 @@ pub struct LiveAlerts {
     pub transfer: Option<TransferAlert>,
     pub message: Option<MessageAlert>,
     pub message_count: usize,
+    pub message_index: usize,
     pub pairing: Option<Pairing>,
 }
 
@@ -212,6 +214,7 @@ pub enum Command {
         accept: bool,
     },
     NextMessage,
+    PreviousMessage,
     PhoneAction {
         device_id: String,
         notif_id: String,
@@ -309,7 +312,7 @@ pub fn live_alerts() -> Subscription<Event> {
 
 struct Watcher {
     selected_message: Option<(String, String)>,
-    next_message: bool,
+    message_step: i8,
     paused: Option<(String, String, Instant)>,
     phone_timer: Option<TimerAlert>,
     next_phone_check: Instant,
@@ -322,7 +325,7 @@ impl Watcher {
     fn new() -> Self {
         Self {
             selected_message: None,
-            next_message: false,
+            message_step: 0,
             paused: None,
             phone_timer: None,
             next_phone_check: Instant::now(),
@@ -385,12 +388,12 @@ impl Watcher {
             None => (None, (Vec::new(), HashMap::new())),
         };
         let message_count = messages.len();
-        let message = select_message(
+        let (message, message_index) = select_message(
             &mut messages,
             self.selected_message.as_ref(),
-            self.next_message,
+            self.message_step,
         );
-        self.next_message = false;
+        self.message_step = 0;
         self.selected_message = message
             .as_ref()
             .map(|m| (m.device_id.clone(), m.notif_id.clone()));
@@ -404,6 +407,7 @@ impl Watcher {
             transfer: self.transfer(),
             message,
             message_count,
+            message_index,
             pairing,
         }
     }
@@ -688,7 +692,11 @@ impl Watcher {
                 None => return false,
             },
             Command::NextMessage => {
-                self.next_message = true;
+                self.message_step = 1;
+                return true;
+            }
+            Command::PreviousMessage => {
+                self.message_step = -1;
                 return true;
             }
             Command::Pair { request, accept } => {
@@ -798,6 +806,20 @@ async fn connect_session() -> Option<Connection> {
 
 fn kde_notification_path(device_id: &str, notif_id: &str) -> String {
     format!("/modules/kdeconnect/devices/{device_id}/notifications/{notif_id}")
+}
+
+fn cached_kde_file(path: &str) -> Option<std::path::PathBuf> {
+    if path.trim().is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(path);
+    let user = std::env::var_os("USER")?;
+    let cache = std::env::temp_dir().join(format!("kdeconnect_{}", user.to_string_lossy()));
+    (path.parent() == Some(cache.as_path())
+        && path
+            .symlink_metadata()
+            .is_ok_and(|stat| stat.is_file() && stat.len() < 4_000_000))
+    .then_some(path)
 }
 
 fn spawn_share_listener(tx: Sender<Internal>) {
@@ -1306,10 +1328,10 @@ async fn notification_properties(
 fn select_message(
     messages: &mut [MessageAlert],
     selected: Option<&(String, String)>,
-    advance: bool,
-) -> Option<MessageAlert> {
+    step: i8,
+) -> (Option<MessageAlert>, usize) {
     if messages.is_empty() {
-        return None;
+        return (None, 0);
     }
     messages.sort_by(|a, b| {
         a.reply_id
@@ -1324,8 +1346,10 @@ fn select_message(
                 .iter()
                 .position(|m| &m.device_id == device && &m.notif_id == id)
         })
-        .map_or(0, |i| (i + usize::from(advance)) % messages.len());
-    Some(messages[index].clone())
+        .map_or(0, |i| {
+            (i as isize + isize::from(step)).rem_euclid(messages.len() as isize) as usize
+        });
+    (Some(messages[index].clone()), index)
 }
 
 async fn poll_messages(
@@ -1435,10 +1459,12 @@ async fn poll_messages(
             if title.trim().is_empty() && text.trim().is_empty() {
                 continue;
             }
+            let icon_path = cached_kde_file(&value_string(props.get("iconPath")));
             messages.push(MessageAlert {
                 dismissable: !internal_id.is_empty() && value_bool(props.get("dismissable")),
                 internal_id,
                 actions,
+                icon_path,
                 device_id: device_id.clone(),
                 device_name: device_name.clone(),
                 notif_id: notif_id.clone(),
@@ -1517,6 +1543,42 @@ mod tests {
             Some(Instant::now() - TRANSFER_DONE_HOLD);
         watcher.prune_transfers();
         assert!(watcher.transfer().is_none());
+    }
+
+    fn message(device: &str, id: &str) -> MessageAlert {
+        MessageAlert {
+            device_id: device.into(),
+            device_name: "Phone".into(),
+            notif_id: id.into(),
+            app_name: "App".into(),
+            title: id.into(),
+            text: String::new(),
+            reply_id: String::new(),
+            internal_id: String::new(),
+            actions: Vec::new(),
+            icon_path: None,
+            dismissable: false,
+        }
+    }
+
+    #[test]
+    fn message_selection_wraps_in_both_directions() {
+        let mut messages = vec![message("b", "1"), message("a", "1"), message("a", "2")];
+        let (first, index) = select_message(&mut messages, None, 0);
+        assert_eq!(index, 0);
+        assert_eq!(first.unwrap().device_id, "a");
+        let key = ("a".to_string(), "1".to_string());
+        let (next, index) = select_message(&mut messages, Some(&key), 1);
+        assert_eq!((index, next.unwrap().notif_id.as_str()), (1, "2"));
+        let (prev, index) = select_message(&mut messages, Some(&key), -1);
+        assert_eq!((index, prev.unwrap().device_id.as_str()), (2, "b"));
+    }
+
+    #[test]
+    fn cached_kde_icon_requires_regular_file_in_user_cache() {
+        assert!(cached_kde_file("").is_none());
+        let path = std::env::temp_dir().join("not-a-kde-cache-file");
+        assert!(cached_kde_file(path.to_str().unwrap()).is_none());
     }
 
     #[tokio::test]

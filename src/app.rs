@@ -1678,12 +1678,6 @@ impl cosmic::Application for CosmicNotifications {
                 return cosmic::task::message(cosmic::Action::Surface(a));
             }
             Message::PopupSize(id, mut size) => {
-                if self.live.id == Some(id) {
-                    // The layer includes transparent space between cards and around Collapse.
-                    // Whole-window blur would expose the rectangular layer bounds.
-                    return iced::platform_specific::shell::wayland::commands::blur::blur(id, None)
-                        .discard();
-                }
                 let Some(slot) = self
                     .top
                     .popups
