@@ -1,19 +1,199 @@
 use super::*;
 use crate::live_alerts::{Command, Event, LiveAlerts, LiveKind, MediaAlert, TransferState};
 use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
+use cosmic::iced::advanced::{
+    Clipboard, Layout, Shell, Widget,
+    layout, mouse, overlay, renderer, widget,
+};
 use cosmic::iced::platform_specific::shell::wayland::commands::layer_surface::{
-    set_keyboard_interactivity, set_size,
+    set_input_zone, set_keyboard_interactivity,
 };
 use cosmic::iced::widget::{column, slider};
+use cosmic::iced::{Event as UiEvent, Rectangle, Size};
 use std::rc::Rc;
+
+/// Lays `content` out at a fixed target size regardless of the parent limits.
+///
+/// The live-alert surface stays at a fixed size; only the visible island grows
+/// or shrinks inside it. If the card were laid out against the current island
+/// bounds, every animation frame would reflow/squash text and controls to fit
+/// the intermediate height. Instead the card keeps its full target layout and
+/// the shrinking/growing island clips it.
+struct FixedStage<'a> {
+    content: Element<'a, Message>,
+    size: Size,
+}
+
+impl<'a> FixedStage<'a> {
+    fn new(content: impl Into<Element<'a, Message>>, size: (u32, u32)) -> Self {
+        Self {
+            content: content.into(),
+            size: Size::new(size.0 as f32, size.1 as f32),
+        }
+    }
+}
+
+impl Widget<Message, cosmic::Theme, cosmic::Renderer> for FixedStage<'_> {
+    fn tag(&self) -> widget::tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> widget::tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<widget::Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&mut self, tree: &mut widget::Tree) {
+        self.content.as_widget_mut().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size {
+            width: Length::Fixed(self.size.width),
+            height: Length::Fixed(self.size.height),
+        }
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut widget::Tree,
+        renderer: &cosmic::Renderer,
+        _limits: &layout::Limits,
+    ) -> layout::Node {
+        let limits = layout::Limits::new(Size::ZERO, self.size);
+        let node = self
+            .content
+            .as_widget_mut()
+            .layout(tree, renderer, &limits);
+        layout::Node::with_children(self.size, vec![node])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut widget::Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        self.content.as_widget_mut().operate(
+            tree,
+            layout.children().next().unwrap(),
+            renderer,
+            operation,
+        );
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut widget::Tree,
+        event: &UiEvent,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            tree,
+            event,
+            layout.children().next().unwrap(),
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &widget::Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            tree,
+            layout.children().next().unwrap(),
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+
+        if let Some(clipped_viewport) = bounds.intersection(viewport) {
+            self.content.as_widget().draw(
+                tree,
+                renderer,
+                theme,
+                style,
+                layout.children().next().unwrap(),
+                cursor,
+                &clipped_viewport,
+            );
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut widget::Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            tree,
+            layout.children().next().unwrap(),
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a> From<FixedStage<'a>> for Element<'a, Message> {
+    fn from(stage: FixedStage<'a>) -> Self {
+        Element::new(stage)
+    }
+}
 
 const IDLE: Duration = Duration::from_secs(2);
 const OPEN: Duration = Duration::from_millis(280);
 const CLOSE: Duration = Duration::from_millis(220);
 const WIDTH: f32 = 396.0;
+const SURFACE_WIDTH: u32 = WIDTH as u32;
+const SURFACE_HEIGHT: u32 = 640;
 const COMPACT_HEIGHT: u32 = 38;
 const COMPACT_RADIUS: u32 = 19;
 const EXPANDED_RADIUS: u32 = 28;
+
+/// Input region for the visible island inside the fixed-size layer surface.
+fn island_rect(size: (u32, u32)) -> Rectangle {
+    Rectangle {
+        x: (SURFACE_WIDTH as f32 - size.0 as f32) / 2.0,
+        y: 0.0,
+        width: size.0 as f32,
+        height: size.1 as f32,
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -363,6 +543,17 @@ mod tests {
     }
 
     #[test]
+    fn island_input_region_is_centered_inside_fixed_surface() {
+        let compact = island_rect((150, 38));
+        assert_eq!(compact.x, (SURFACE_WIDTH as f32 - 150.0) / 2.0);
+        assert_eq!(compact.y, 0.0);
+        assert_eq!((compact.width, compact.height), (150.0, 38.0));
+        let expanded = island_rect((SURFACE_WIDTH, 178));
+        assert_eq!(expanded.x, 0.0);
+        assert_eq!((expanded.width, expanded.height), (SURFACE_WIDTH as f32, 178.0));
+    }
+
+    #[test]
     fn file_sizes_are_human_readable() {
         assert_eq!(file_size(512), "512 B");
         assert_eq!(file_size(2048), "2 KB");
@@ -576,12 +767,12 @@ impl CosmicNotifications {
             let size_changed = size != live.size;
             if size_changed {
                 live.size = size;
-                tasks.push(set_size(id, Some(size.0), Some(size.1)));
+                // The layer surface is fixed; keep its clickable region on the
+                // visible island so transparent space passes input through.
+                tasks.push(set_input_zone(id, Some(vec![island_rect(size)])));
             }
             // The compositor rejects radii larger than half the live surface.
-            // Clamp every frame and resend alongside each size step: libcosmic
-            // only sees the new size after the configure round-trip, so relying
-            // on a radius change alone can leave the corner radius stale.
+            // Clamp every frame and resend alongside each size step.
             let radius = clamped_radius(desired_radius, size);
             if size_changed || radius != live.radius {
                 live.radius = radius;
@@ -626,9 +817,12 @@ impl CosmicNotifications {
                 right: 0,
                 bottom: 0,
             },
-            size: Some((Some(target.0), Some(target.1))),
+            input_zone: Some(vec![island_rect(target)]),
+            size: Some((Some(SURFACE_WIDTH), Some(SURFACE_HEIGHT))),
             output: IcedOutput::Active,
-            size_limits: Limits::NONE.max_width(WIDTH).max_height(640.),
+            size_limits: Limits::NONE
+                .max_width(WIDTH)
+                .max_height(SURFACE_HEIGHT as f32),
             ..Default::default()
         });
         Task::batch([
@@ -1046,8 +1240,7 @@ impl State {
         if self.opening.is_none() && self.closing.is_none() && self.motion.is_none() {
             return Subscription::none();
         }
-        iced::time::every(Duration::from_millis(16))
-            .map(|_| Message::Live(Action::Frame))
+        iced::window::frames().map(|_| Message::Live(Action::Frame))
     }
 
     fn hover(&mut self, inside: bool, now: Instant) {
@@ -1248,10 +1441,7 @@ impl State {
             self.compact_size()
         };
         let animated = self.animate(content);
-        let stage = iced_container(animated)
-            .width(Length::Fixed(fixed_width as f32))
-            .height(Length::Fixed(fixed_height as f32))
-            .clip(true);
+        let stage = FixedStage::new(animated, (fixed_width, fixed_height));
         let desired_radius = if self.expanded {
             EXPANDED_RADIUS
         } else {
@@ -1262,11 +1452,17 @@ impl State {
         } else {
             desired_radius
         };
+        let (width, height) = self.size;
         let panel = iced_container(stage)
-            .width(Length::Fill)
-            .height(Length::Fill)
+            .width(Length::Fixed(width as f32))
+            .height(Length::Fixed(height as f32))
             .clip(true)
             .class(panel_style(radius as f32, self.expanded));
+        let panel = iced_container(panel)
+            .width(Length::Fixed(SURFACE_WIDTH as f32))
+            .height(Length::Fixed(SURFACE_HEIGHT as f32))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Start);
         let area = if !self.expanded {
             mouse_area(panel)
                 .on_press(Message::Live(Action::Expand))
