@@ -1678,6 +1678,9 @@ impl cosmic::Application for CosmicNotifications {
                 return cosmic::task::message(cosmic::Action::Surface(a));
             }
             Message::PopupSize(id, mut size) => {
+                if self.live.id == Some(id) {
+                    return self.refresh_live_overlay();
+                }
                 let Some(slot) = self
                     .top
                     .popups

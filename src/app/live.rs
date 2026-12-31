@@ -5,6 +5,7 @@ use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget,
     layout, mouse, overlay, renderer, widget,
 };
+use cosmic::iced::platform_specific::shell::wayland::commands::blur::blur;
 use cosmic::iced::platform_specific::shell::wayland::commands::layer_surface::{
     set_input_zone, set_keyboard_interactivity,
 };
@@ -193,6 +194,68 @@ fn island_rect(size: (u32, u32)) -> Rectangle {
         width: size.0 as f32,
         height: size.1 as f32,
     }
+}
+
+/// Tile a rounded rectangle with pixel-aligned rectangles so a Wayland region
+/// can follow the island's rounded corners.
+fn rounded_rect_region(rect: Rectangle, radius: u32) -> Vec<Rectangle> {
+    let x = rect.x.round() as i32;
+    let y = rect.y.round() as i32;
+    let width = rect.width.round() as i32;
+    let height = rect.height.round() as i32;
+    if width <= 0 || height <= 0 {
+        return Vec::new();
+    }
+    let radius = (radius as i32).clamp(0, width.min(height) / 2);
+    if radius == 0 {
+        return vec![Rectangle {
+            x: x as f32,
+            y: y as f32,
+            width: width as f32,
+            height: height as f32,
+        }];
+    }
+    let inset_at = |dy: i32| -> i32 {
+        let cy = radius as f32 - (dy as f32 + 0.5);
+        let reach = (radius as f32 * radius as f32 - cy * cy).max(0.0).sqrt();
+        (radius as f32 - reach).ceil() as i32
+    };
+    let mut rects = Vec::with_capacity((radius * 2 + 1) as usize);
+    for dy in 0..radius {
+        let inset = inset_at(dy);
+        rects.push(Rectangle {
+            x: (x + inset) as f32,
+            y: (y + dy) as f32,
+            width: (width - 2 * inset) as f32,
+            height: 1.0,
+        });
+    }
+    let middle = height - radius * 2;
+    if middle > 0 {
+        rects.push(Rectangle {
+            x: x as f32,
+            y: (y + radius) as f32,
+            width: width as f32,
+            height: middle as f32,
+        });
+    }
+    for dy in 0..radius {
+        let inset = inset_at(dy);
+        rects.push(Rectangle {
+            x: (x + inset) as f32,
+            y: (y + height - 1 - dy) as f32,
+            width: (width - 2 * inset) as f32,
+            height: 1.0,
+        });
+    }
+    rects
+}
+
+/// Blur region for the visible island when frosted blur is active.
+fn live_blur_region(size: (u32, u32), radius: u32) -> Option<Vec<Rectangle>> {
+    cosmic::theme::active()
+        .transparent
+        .then(|| rounded_rect_region(island_rect(size), radius))
 }
 
 #[derive(Clone, Copy)]
@@ -554,6 +617,27 @@ mod tests {
     }
 
     #[test]
+    fn blur_region_follows_rounded_island() {
+        let island = island_rect((SURFACE_WIDTH, 178));
+        let region = rounded_rect_region(island, EXPANDED_RADIUS);
+        assert_eq!(region.len(), EXPANDED_RADIUS as usize * 2 + 1);
+        for rect in &region {
+            assert!(rect.x >= island.x - 0.01);
+            assert!(rect.y >= island.y - 0.01);
+            assert!(rect.x + rect.width <= island.x + island.width + 0.01);
+            assert!(rect.y + rect.height <= island.y + island.height + 0.01);
+        }
+        let top = region.first().unwrap();
+        assert!(top.x > island.x);
+        assert!(top.width < island.width);
+        let middle = &region[EXPANDED_RADIUS as usize];
+        assert_eq!((middle.x, middle.width, middle.height), (island.x, island.width, 178.0 - 56.0));
+        let compact = rounded_rect_region(island_rect((150, 38)), COMPACT_RADIUS);
+        assert!(compact.iter().all(|r| r.x >= 123.0 && r.x + r.width <= 273.0));
+        assert_eq!(rounded_rect_region(island, 0).len(), 1);
+    }
+
+    #[test]
     fn file_sizes_are_human_readable() {
         assert_eq!(file_size(512), "512 B");
         assert_eq!(file_size(2048), "2 KB");
@@ -764,7 +848,11 @@ impl CosmicNotifications {
                 live.target = target;
             }
             let size = live.current_size(now);
+            let radius = clamped_radius(desired_radius, size);
             let size_changed = size != live.size;
+            let radius_changed = radius != live.radius;
+            let animating =
+                live.opening.is_some() || live.closing.is_some() || live.motion.is_some();
             if size_changed {
                 live.size = size;
                 // The layer surface is fixed; keep its clickable region on the
@@ -773,10 +861,17 @@ impl CosmicNotifications {
             }
             // The compositor rejects radii larger than half the live surface.
             // Clamp every frame and resend alongside each size step.
-            let radius = clamped_radius(desired_radius, size);
-            if size_changed || radius != live.radius {
+            if size_changed || radius_changed {
                 live.radius = radius;
                 tasks.push(corner_radius(id, Some(corner_radius_for(radius))).discard());
+            }
+            // libcosmic auto-enables full-surface blur for untracked layer
+            // surfaces. Keep the blur region on the visible island instead, and
+            // resend it while animating so it wins over the initial configure.
+            if size_changed || radius_changed || animating {
+                if let Some(region) = live_blur_region(size, radius) {
+                    tasks.push(blur(id, Some(region)).discard());
+                }
             }
             if keyboard != live.keyboard {
                 live.keyboard = keyboard;
@@ -825,10 +920,25 @@ impl CosmicNotifications {
                 .max_height(SURFACE_HEIGHT as f32),
             ..Default::default()
         });
-        Task::batch([
+        let mut tasks = vec![
             create,
             corner_radius(id, Some(corner_radius_for(radius))).discard(),
-        ])
+        ];
+        if let Some(region) = live_blur_region(target, radius) {
+            tasks.push(blur(id, Some(region)).discard());
+        }
+        Task::batch(tasks)
+    }
+
+    /// Re-apply the live surface's overlay regions after the compositor opens
+    /// or configures it (libcosmic applies a full-surface blur on open).
+    pub(super) fn refresh_live_overlay(&self) -> Task<Message> {
+        let Some(id) = self.live.id else {
+            return Task::none();
+        };
+        live_blur_region(self.live.size, self.live.radius)
+            .map(|region| blur(id, Some(region)).discard())
+            .unwrap_or_else(Task::none)
     }
 }
 
